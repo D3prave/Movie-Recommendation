@@ -271,9 +271,6 @@ def filter_panel(prefix):
             if years != (YEAR_MIN, YEAR_MAX):
                 f.years = years
             f.genres = st.multiselect("Genres (all of them)", all_genres(movies), key=f"{prefix}_genres")
-            f.min_votes = st.select_slider("Minimum votes", [0, 100, 500, 1000, 5000, 20000, 100000],
-                                           key=f"{prefix}_votes",
-                                           help="Hide films few people have rated.")
         with c2:
             if HAS_RUNTIME:
                 runtime = st.slider("Runtime (minutes)", 0, RUNTIME_MAX, (0, RUNTIME_MAX), step=10,
@@ -351,12 +348,7 @@ with tab_recommend:
         disliked = st.multiselect("Movies you didn't enjoy:", options=labels, key="rec_disliked",
                                   help="Recommendations that resemble these are pushed down.")
     rec_filters = filter_panel("rec")
-    c_n, c_var = st.columns(2)
-    with c_n:
-        top_n = st.radio("How many:", [10, 20, 50], horizontal=True, key="rec_n")
-    with c_var:
-        diversity = st.slider("Variety", 0.0, 0.8, 0.3, 0.1, key="rec_variety",
-                              help="Higher values mean fewer sequels and near-duplicates.")
+    top_n = st.radio("How many:", [10, 20, 50], horizontal=True, key="rec_n")
     if st.button("Get Recommendations", key="recommend_button", type="primary"):
         st.session_state.rec_go = True
     if st.session_state.get("rec_go"):
@@ -365,8 +357,7 @@ with tab_recommend:
         else:
             with st.spinner("Finding movies..."):
                 results = features.recommend_for(recommender, liked, disliked, rec_filters, top_n,
-                                                 streaming_check=stream_check(rec_filters),
-                                                 diversity=diversity)
+                                                 streaming_check=stream_check(rec_filters))
             st.write("🎬 **Movies you might like:**")
             show_results(results, "rec", "Nothing matches those filters. Try loosening them.")
 

@@ -7,7 +7,7 @@ A Streamlit app that recommends movies from a catalogue of about 24,000 films (e
 ## **🚀 What it does**
 
 - **Recommendations**: pick one or more movies you liked, and optionally some you didn't, to steer away from similar films. Each result comes with a one-line reason, such as "Like Arrival: same director (Denis Villeneuve); themes: alien contact".
-- **Filters**: release year, genres, runtime, original language, minimum votes, and "only what I can stream" on your own services.
+- **Filters**: release year, genres, runtime, original language and "only what I can stream" on your own services.
 - **Search in plain words**: "slow-burn sci-fi like Arrival", "feel-good 90s comedy", "korean thriller after 2010". The app shows how it read the query: seed movies, genres, decades, length, language and mood.
 - **Where to watch**: where each movie streams, rents or sells in your country (JustWatch data via TMDB).
 - **Ratings and watchlist**: rate any movie 1 to 5 stars and save films for later. The For you tab recommends from your ratings: 4 and 5 stars pull towards similar films, 1 and 2 stars push away. On the public app each visitor's ratings stay in their own browser (localStorage), private to them; on your own computer they're saved in data/user_profile.json (set PROFILE_STORAGE=file or browser to override). Export and import are on the My movies tab.
