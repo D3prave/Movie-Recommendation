@@ -22,11 +22,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
-from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
-from sklearn.metrics.pairwise import linear_kernel
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
 import features
 from features import Filters
+from recommender import all_genres
 
 THIS_YEAR = dt.date.today().year
 
@@ -229,7 +229,7 @@ def parse_query(text, movies, title_index=None):
             expansions.append(words)
 
     # Genres (after moods, so "epic" is a mood and not an alias).
-    known = set(features.recommender.all_genres(movies))
+    known = set(all_genres(movies))
     genres = []
     for alias, genre in sorted(GENRE_ALIASES.items(), key=lambda kv: -len(kv[0])):
         m, lower = _take(r"\b" + re.escape(alias) + r"\b", lower)
@@ -243,39 +243,39 @@ def parse_query(text, movies, title_index=None):
     words = [w for w in re.findall(r"[a-z0-9'-]+", lower)
              if w not in ENGLISH_STOP_WORDS and w not in FILLER and len(w) > 1]
     q.free_text = " ".join(words)
-    q.query_text = " ".join([q.free_text] + expansions).strip()
+    q.query_text = " ".join([q.free_text] + q.moods + expansions).strip()
     return q
 
 
-class TextIndex:
-    """TF-IDF over title, plot, tagline-like keywords and genres, for free-text queries.
+RRF_K = 10  # reciprocal-rank fusion constant: lower trusts the top of each list more
 
-    Separate from the recommender's own model on purpose: it only answers
-    "which plots match these words". If the recommender gains a query encoder,
-    `search()` can use that instead.
+
+def _fuse(lists, weights, k=RRF_K):
+    """Reciprocal-rank fusion of ranked row lists. Returns (row indices, scores), best first."""
+    scores = {}
+    for rows, w in zip(lists, weights, strict=True):
+        for rank, idx in enumerate(rows.index):
+            scores[idx] = scores.get(idx, 0.0) + w / (k + rank + 1)
+    order = sorted(scores, key=scores.get, reverse=True)
+    return order, [scores[i] for i in order]
+
+
+def _has_text_match(rec, text):
+    if not text.strip():
+        return False
+    if rec.encoder is not None:
+        return True
+    return rec.vectorizer is not None and rec.vectorizer.transform([text]).nnz > 0
+
+
+def search(rec, query, top_n=10, streaming_check=None, extra_filters=None, title_index=None,
+           diversity=0.2):
+    """Run a natural-language query against an engine.HybridRecommender.
+
+    Seed movies go through rec.recommend(), the rest of the words through
+    rec.search(); both lists are fused by rank. Returns (results, parsed_query).
     """
-
-    def __init__(self, movies):
-        keywords = movies["Keywords"].fillna("").str.replace(",", " ", regex=False)
-        docs = (movies["Title"] + " " + movies["Overview"].fillna("") + " " + keywords + " "
-                + keywords + " " + movies["Genre"].str.replace(",", " ", regex=False))
-        self.vectorizer = TfidfVectorizer(stop_words="english", sublinear_tf=True,
-                                          ngram_range=(1, 2), min_df=1 if len(movies) < 5000 else 2,
-                                          dtype=np.float32)
-        self.matrix = self.vectorizer.fit_transform(docs)
-
-    def scores(self, text):
-        if not text.strip():
-            return None
-        vec = self.vectorizer.transform([text])
-        if vec.nnz == 0:
-            return None
-        return np.asarray(linear_kernel(vec, self.matrix)).ravel()
-
-
-def search(movies, model, text_index, query, top_n=10, streaming_check=None, extra_filters=None,
-           title_index=None):
-    """Run a natural-language query. Returns (results, parsed_query)."""
+    movies = rec.movies
     q = parse_query(query, movies, title_index) if isinstance(query, str) else query
     filters = q.filters
     if q.unmatched_seeds:
@@ -289,42 +289,50 @@ def search(movies, model, text_index, query, top_n=10, streaming_check=None, ext
         filters.providers = extra_filters.providers or filters.providers
         filters.min_votes = max(filters.min_votes, extra_filters.min_votes)
 
-    parts, weights = [], []
-    seed_scores = features.score_all(movies, model, q.seeds) if q.seeds else None
-    if seed_scores is not None:
-        parts.append(np.nan_to_num(features._normalise(seed_scores)))
-        weights.append(0.65)
-    text_scores = text_index.scores(q.query_text)
-    if text_scores is None and q.free_text:
+    has_text = _has_text_match(rec, q.query_text)
+    if q.free_text and not has_text:
         q.notes.append(f'No plots mention "{q.free_text}".')
-    if text_scores is not None:
-        parts.append(features._normalise(text_scores))
-        weights.append(0.35 if parts[:-1] else 1.0)
+    seeds = list(q.seeds)
 
-    quality = features.quality_scores(movies)
-    if parts:
-        score = sum(w * p for w, p in zip(weights, parts, strict=True)) / sum(weights)
-        # A rating lift, and a small push towards films people have heard of,
-        # so a text match doesn't surface a 100-vote obscurity first.
-        votes = np.log1p(movies["Votes"].astype(float).fillna(0).to_numpy())
-        known = votes / votes.max() if votes.max() > 0 else 0
-        score = score * (0.75 + 0.15 * quality + 0.10 * known)
-    else:
-        score = quality.copy()  # filters only: best rated first
-        if not filters.min_votes:
-            filters.min_votes = int(np.quantile(movies["Votes"].fillna(0), 0.5))
-    exclude = movies["Label"].isin(q.seeds).to_numpy()
+    def run(genre_mask):
+        mask = features.filter_mask(movies, Filters(**{**filters.__dict__, "genres": []}))
+        mask &= genre_mask & ~movies["Label"].isin(seeds).to_numpy()
 
-    results = features.pick_top(movies, score, filters, top_n, exclude=exclude,
-                                streaming_check=streaming_check)
+        if not seeds and not has_text:
+            # Filters only: best rated first, among films enough people have seen.
+            min_votes = filters.min_votes or int(np.quantile(movies["Votes"].fillna(0), 0.5))
+            scores = np.where(mask & (movies["Votes"].fillna(0) >= min_votes).to_numpy(),
+                              features.quality_scores(movies), np.nan)
+            return features.pick_top(movies, scores, Filters(providers=filters.providers), top_n,
+                                     streaming_check=streaming_check)
+
+        def fetch(n):
+            lists, weights = [], []
+            if seeds:
+                lists.append(rec.recommend(seeds, top_n=max(n, 60), mask=mask, diversity=diversity))
+                weights.append(0.65)
+            if has_text:
+                lists.append(rec.search(q.query_text, top_n=max(n, 60), mask=mask))
+                weights.append(0.35 if seeds else 1.0)
+            order, scores = _fuse(lists, weights)
+            out = movies.loc[order[:n]].assign(Score=scores[:n])
+            reasons = lists[0]["Reason"] if seeds and "Reason" in lists[0] else None
+            if reasons is not None:
+                out["Reason"] = reasons.reindex(out.index)
+            return out
+
+        return features.take_top(fetch, top_n, streaming_check, filters.providers,
+                                 limit=int(mask.sum()))
+
+    every_genre = np.ones(len(movies), dtype=bool)
+    for g in filters.genres:
+        every_genre &= features.has_genre(movies["Genre"], g).to_numpy()
+    results = run(every_genre)
     if len(results) < top_n and len(filters.genres) > 1:
-        # All the genres together were too strict: accept any of them.
-        loose = Filters(**{**filters.__dict__, "genres": []})
+        # All the genres together were too strict: top up with films that have any of them.
         any_genre = np.zeros(len(movies), dtype=bool)
         for g in filters.genres:
             any_genre |= features.has_genre(movies["Genre"], g).to_numpy()
-        more = features.pick_top(movies, np.where(any_genre, score, np.nan), loose, top_n,
-                                 exclude=exclude | movies.index.isin(results.index),
-                                 streaming_check=streaming_check)
+        more = run(any_genre & ~movies.index.isin(results.index))
         results = pd.concat([results, more.iloc[: top_n - len(results)]])
     return results, q

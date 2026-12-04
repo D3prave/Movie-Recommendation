@@ -1,7 +1,7 @@
 import os
 import sys
 
-import numpy as np
+import pandas as pd
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -13,14 +13,15 @@ import build_catalogue as bc  # noqa: E402
 import features  # noqa: E402
 import nl_search  # noqa: E402
 from features import Filters, Profile  # noqa: E402
-from recommender import LEGACY_PATH, build_model, load_movies  # noqa: E402
+from engine import HybridRecommender  # noqa: E402
+from recommender import LEGACY_PATH, load_movies  # noqa: E402
 from synthetic import fake_details  # noqa: E402
 
 
 @pytest.fixture(scope="module")
-def legacy():
+def legacy(tmp_path_factory):
     movies = load_movies(LEGACY_PATH)
-    return movies, build_model(movies)
+    return movies, HybridRecommender.load(movies, data_dir=tmp_path_factory.mktemp("none"))
 
 
 @pytest.fixture(scope="module")
@@ -31,7 +32,7 @@ def tmdb(tmp_path_factory):
     path = tmp_path_factory.mktemp("cat") / "movies.parquet"
     bc.to_frame(details).to_parquet(path, index=False)
     movies = load_movies(path)
-    return movies, build_model(movies)
+    return movies, HybridRecommender.load(movies, data_dir=path.parent)
 
 
 def label(movies, title):
@@ -49,45 +50,34 @@ def test_new_columns(legacy, tmdb):
 
 
 # ---- several movies, disliked, filters -------------------------------------- #
-def test_score_all_matches_recommend(legacy):
-    movies, model = legacy
-    liked = [label(movies, "Toy Story")]
-    scores = features.score_all(movies, model, liked)
-    assert np.isnan(scores[movies["Label"] == liked[0]]).all()
-    top = movies.iloc[np.argsort(-np.nan_to_num(scores, nan=-1))[:3]]
-    assert set(top["Title"]) == {"Toy Story 2", "Toy Story 3", "Toy Story 4"}
-    assert features.score_all(movies, model, ["Not a movie (1900)"]) is None
-
-
-def test_disliked_pushes_similar_films_down(legacy):
-    movies, model = legacy
+def test_several_liked_and_disliked(legacy):
+    movies, rec = legacy
     liked = [label(movies, "Toy Story"), label(movies, "The Dark Knight")]
-    base, _ = features.combined_scores(movies, model, loved=liked)
-    steered, seen = features.combined_scores(movies, model, loved=liked,
-                                             disliked=[label(movies, "Batman Begins")])
-    assert seen.sum() == 3
-    i = movies.index[movies["Title"] == "The Dark Knight Rises"][0]
-    j = movies.index[movies["Title"] == "Toy Story 2"][0]
-    assert steered[i] < base[i]
-    assert base[i] - steered[i] > 2 * (base[j] - steered[j])  # Toy Story 2 barely moves
-    assert features.combined_scores(movies, model, disliked=liked)[0] is None
+    base = features.recommend_for(rec, liked, top_n=20, diversity=0)
+    steered = features.recommend_for(rec, liked, [label(movies, "Batman Begins")], top_n=20,
+                                     diversity=0)
+    assert not set(base["Label"]) & set(liked)
+    assert {"Toy Story 2", "The Dark Knight Rises"} <= set(base["Title"])
+    assert "Batman Begins" not in set(steered["Title"])
+    rank = lambda df, t: list(df["Title"]).index(t) if t in set(df["Title"]) else 99  # noqa: E731
+    assert rank(steered, "The Dark Knight Rises") > rank(base, "The Dark Knight Rises")
+    assert "Reason" in steered
 
 
 def test_filters(legacy, tmdb):
-    movies, model = legacy
-    scores, seen = features.combined_scores(movies, model, loved=[label(movies, "Alien")])
+    movies, rec = legacy
     f = Filters(years=(1990, 2009), genres=["Drama"], runtime=(90, 130), min_votes=50000)
-    recs = features.pick_top(movies, scores, f, 10, exclude=seen)
-    assert len(recs) == 10 and recs["Score"].is_monotonic_decreasing
+    recs = features.recommend_for(rec, [label(movies, "Alien")], filters=f, top_n=10)
+    assert len(recs) == 10
     assert recs["Year"].between(1990, 2009).all()
     assert recs["Runtime"].between(90, 130).all()
     assert all("Drama" in g for g in recs["Genre"])
     assert "Alien" not in set(recs["Title"])
 
-    movies, model = tmdb
-    scores = features.quality_scores(movies)
-    recs = features.pick_top(movies, scores, Filters(languages=["ko"]), 20)
+    movies, rec = tmdb
+    recs = features.pick_top(movies, features.quality_scores(movies), Filters(languages=["ko"]), 20)
     assert len(recs) == 20 and set(recs["Language"]) == {"ko"}
+    assert recs["Score"].is_monotonic_decreasing
 
 
 def test_streaming_filter_checks_best_first_and_stops(tmdb):
@@ -102,13 +92,27 @@ def test_streaming_filter_checks_best_first_and_stops(tmdb):
     recs = features.pick_top(movies, scores, Filters(providers=["Netflix"]), 5, streaming_check=check)
     assert len(recs) == 5 and all(int(i) % 3 == 0 for i in recs["TMDB_ID"])
     assert len(checked) <= 40  # stopped after the first chunk
-    recs = features.pick_top(movies, scores, Filters(), 5, streaming_check=check)
+    features.pick_top(movies, scores, Filters(), 5, streaming_check=check)
     assert len(checked) <= 40  # no services picked: no lookups
+
+
+def test_streaming_filter_asks_for_more_when_few_stream(legacy):
+    movies, rec = legacy
+    seen = []
+
+    def check(row):
+        seen.append(row.name)
+        return not pd.isna(row["Year"]) and row["Year"] < 1960
+
+    recs = features.recommend_for(rec, [label(movies, "Toy Story")], top_n=5,
+                                  filters=Filters(providers=["X"]), streaming_check=check)
+    assert len(recs) == 5 and (recs["Year"] < 1960).all()
+    assert len(seen) == len(set(seen)) <= features.MAX_STREAMING_CHECKS
 
 
 # ---- profile ------------------------------------------------------------------ #
 def test_profile_round_trip_and_personal_picks(legacy, tmp_path):
-    movies, model = legacy
+    movies, rec = legacy
     path = tmp_path / "profile.json"
     p = Profile(path)
     row = lambda t: movies[movies["Title"] == t].iloc[0]  # noqa: E731
@@ -122,7 +126,7 @@ def test_profile_round_trip_and_personal_picks(legacy, tmp_path):
     assert p2.rating(row("Toy Story")) == 5 and p2.in_watchlist(row("Up"))
     loved, liked, disliked = p2.rated_labels(movies)
     assert (len(loved), len(liked), len(disliked)) == (1, 1, 1)
-    recs = features.personal_recommendations(movies, model, p2, top_n=10)
+    recs = features.personal_recommendations(rec, p2, top_n=10, diversity=0)
     assert len(recs) == 10
     assert not set(recs["Title"]) & {"Toy Story", "Finding Nemo", "The Exorcist", "Heat"}
     assert "Toy Story 2" in set(recs["Title"])
@@ -143,15 +147,15 @@ def test_profile_ignores_corrupt_file(tmp_path):
 
 
 def test_nothing_rated_gives_empty_personal_picks(legacy, tmp_path):
-    movies, model = legacy
-    assert features.personal_recommendations(movies, model, Profile(tmp_path / "p.json")).empty
+    _, rec = legacy
+    assert features.personal_recommendations(rec, Profile(tmp_path / "p.json")).empty
 
 
 # ---- natural-language search -------------------------------------------------- #
 @pytest.fixture(scope="module")
 def search_env(legacy):
-    movies, model = legacy
-    return movies, model, nl_search.TextIndex(movies), nl_search.build_title_index(movies)
+    movies, rec = legacy
+    return movies, rec, nl_search.build_title_index(movies)
 
 
 @pytest.mark.parametrize("query, seeds, years, genres, runtime, moods", [
@@ -164,7 +168,7 @@ def search_env(legacy):
     ("like The French Connection", ["The French Connection"], None, [], None, []),
 ])
 def test_parse(search_env, query, seeds, years, genres, runtime, moods):
-    movies, _, _, titles = search_env
+    movies, _, titles = search_env
     q = nl_search.parse_query(query, movies, titles)
     assert [movies.loc[movies["Label"] == s, "Title"].iloc[0] for s in q.seeds][:len(seeds)] == seeds
     assert q.filters.years == years
@@ -175,8 +179,8 @@ def test_parse(search_env, query, seeds, years, genres, runtime, moods):
 
 
 def test_search_results_respect_parsed_filters(search_env):
-    movies, model, text, titles = search_env
-    results, q = nl_search.search(movies, model, text, "sci-fi like Alien from the 80s", 5,
+    movies, rec, titles = search_env
+    results, q = nl_search.search(rec, "sci-fi like Alien from the 80s", 5,
                                   title_index=titles)
     assert len(results) == 5
     assert "Alien" not in set(results["Title"])
@@ -185,18 +189,17 @@ def test_search_results_respect_parsed_filters(search_env):
 
 
 def test_search_free_text_and_notes(search_env):
-    movies, model, text, titles = search_env
-    results, q = nl_search.search(movies, model, text, "toy collector rescue mission", 3, title_index=titles)
+    movies, rec, titles = search_env
+    results, q = nl_search.search(rec, "toy collector rescue mission", 3, title_index=titles)
     assert "Toy Story 2" in set(results["Title"])
-    _, q = nl_search.search(movies, model, text, "korean thriller like Zzzqqq Film", 3,
+    _, q = nl_search.search(rec, "korean thriller like Zzzqqq Film", 3,
                             title_index=titles)
     assert any("language" in n for n in q.notes)
     assert any("Zzzqqq" in n for n in q.notes)
 
 
 def test_search_language_on_tmdb_catalogue(tmdb):
-    movies, model = tmdb
-    text = nl_search.TextIndex(movies)
-    results, q = nl_search.search(movies, model, text, "korean drama", 5)
+    movies, rec = tmdb
+    results, q = nl_search.search(rec, "korean drama", 5)
     assert q.filters.languages == ["ko"]
     assert set(results["Language"]) <= {"ko"}
