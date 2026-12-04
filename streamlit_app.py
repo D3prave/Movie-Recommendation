@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 
 import features
 import nl_search
-from engine import HybridRecommender
+from engine import CF_PATH, HybridRecommender
 from features import Filters, Profile, movie_key
 from recommender import (
     CATALOGUE_PATH,
@@ -44,9 +44,13 @@ def get_movies():
 
 
 @st.cache_resource
-def get_recommender(movies):
-    # Uses data/cf.npz when it has been built (see README).
+def get_recommender(movies, cf_version):
+    # cf_version (the file's mtime) is only a cache key: a fresh data/cf.npz rebuilds the model.
     return HybridRecommender.load(movies)
+
+
+def cf_version():
+    return CF_PATH.stat().st_mtime if CF_PATH.exists() else None
 
 
 @st.cache_resource
@@ -91,7 +95,7 @@ def fetch_tmdb_poster(title, year):
 
 
 movies = get_movies()
-recommender = get_recommender(movies)
+recommender = get_recommender(movies, cf_version())
 profile = get_profile()
 watch = get_watch_client()
 USING_TMDB = CATALOGUE_PATH.exists()
