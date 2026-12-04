@@ -1,7 +1,8 @@
-streamlit>=1.40,<2
+streamlit>=1.50,<2
 pandas>=2.2,<4
 numpy>=1.26,<3
 scikit-learn>=1.5,<2
 python-dotenv>=1.0,<2
 requests>=2.32,<3
+scipy>=1.11,<2
 cryptography>=42,<60
