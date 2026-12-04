@@ -1,3 +1,6 @@
+# Written by scripts/refresh_catalogue.sh and build_catalogue.py
+data/refresh.log
+data/*.tmp
 .env
 app.py
 .DS_Store
