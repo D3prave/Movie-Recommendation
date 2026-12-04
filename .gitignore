@@ -9,3 +9,8 @@ data/movies.parquet
 # Your ratings and watchlist, saved by the app
 data/user_profile.json
 data/user_profile.tmp
+# Built by scripts/build_embeddings.py and scripts/build_cf.py; kept local
+data/embeddings.npz
+data/cf.npz
+data/*.tmp.npz
+data/movielens/

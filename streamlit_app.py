@@ -7,12 +7,12 @@ from dotenv import load_dotenv
 
 import features
 import nl_search
+from engine import HybridRecommender
 from features import Filters, Profile, movie_key
 from recommender import (
     CATALOGUE_PATH,
     TMDB_IMAGE_BASE_URL,
     all_genres,
-    build_model,
     filter_and_sort,
     load_movies,
 )
@@ -44,13 +44,9 @@ def get_movies():
 
 
 @st.cache_resource
-def get_model(movies):
-    return build_model(movies)
-
-
-@st.cache_resource
-def get_text_index(_movies, n_movies):
-    return nl_search.TextIndex(_movies)
+def get_recommender(movies):
+    # Uses data/embeddings.npz and data/cf.npz when they have been built (see README).
+    return HybridRecommender.load(movies)
 
 
 @st.cache_resource
@@ -95,7 +91,7 @@ def fetch_tmdb_poster(title, year):
 
 
 movies = get_movies()
-model = get_model(movies)
+recommender = get_recommender(movies)
 profile = get_profile()
 watch = get_watch_client()
 USING_TMDB = CATALOGUE_PATH.exists()
@@ -172,7 +168,7 @@ def movie_card(row, context):
             f"**Genre:** {row['Genre']} · **Director:** {row['Director'] or '–'}{runtime}{lang}"
         )
         if isinstance(row.get("Reason"), str) and row["Reason"]:
-            st.markdown(f"💡 *{row['Reason']}*")
+            st.caption(f"💡 {row['Reason']}")
         st.write(row["Overview"])
         where_to_watch(row)
 
@@ -302,7 +298,12 @@ with tab_recommend:
         disliked = st.multiselect("Movies you didn't enjoy:", options=labels, key="rec_disliked",
                                   help="Recommendations that resemble these are pushed down.")
     rec_filters = filter_panel("rec")
-    top_n = st.radio("How many:", [10, 20, 50], horizontal=True, key="rec_n")
+    c_n, c_var = st.columns(2)
+    with c_n:
+        top_n = st.radio("How many:", [10, 20, 50], horizontal=True, key="rec_n")
+    with c_var:
+        diversity = st.slider("Variety", 0.0, 0.8, 0.3, 0.1, key="rec_variety",
+                              help="Higher values mean fewer sequels and near-duplicates.")
     if st.button("Get Recommendations", key="recommend_button", type="primary"):
         st.session_state.rec_go = True
     if st.session_state.get("rec_go"):
@@ -310,9 +311,9 @@ with tab_recommend:
             st.error("Please select at least one movie.")
         else:
             with st.spinner("Finding movies..."):
-                scores, seen = features.combined_scores(movies, model, loved=liked, disliked=disliked)
-                results = features.pick_top(movies, scores, rec_filters, top_n, exclude=seen,
-                                            streaming_check=stream_check(rec_filters))
+                results = features.recommend_for(recommender, liked, disliked, rec_filters, top_n,
+                                                 streaming_check=stream_check(rec_filters),
+                                                 diversity=diversity)
             st.write("🎬 **Movies you might like:**")
             show_results(results, "rec", "Nothing matches those filters. Try loosening them.")
 
@@ -332,7 +333,7 @@ with tab_search:
     if query.strip():
         with st.spinner("Searching..."):
             results, parsed = nl_search.search(
-                movies, model, get_text_index(movies, len(movies)), query, top_n=15,
+                recommender, query, top_n=15,
                 streaming_check=stream_check(search_filters), extra_filters=search_filters,
                 title_index=get_title_index(movies, len(movies)))
         understood = parsed.describe()
@@ -355,7 +356,7 @@ with tab_for_you:
                    f"{len(disliked_rated)} low-rated movies. Movies you've rated are left out.")
         you_filters = filter_panel("you")
         with st.spinner("Personalising..."):
-            results = features.personal_recommendations(movies, model, profile, you_filters, 15,
+            results = features.personal_recommendations(recommender, profile, you_filters, 15,
                                                         streaming_check=stream_check(you_filters))
         show_results(results, "you", "Nothing matches those filters. Try loosening them.")
 

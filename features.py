@@ -1,10 +1,10 @@
 """App features built on top of the recommender: several-movie and personal
 recommendations, filters, and a saved profile of ratings and a watchlist.
 
-Nothing here knows how the recommender scores movies. It only calls
-`recommender.build_model()` and `recommender.recommend()` through
-`score_all()`, so the scoring model can change underneath without touching
-this module or the UI. Kept free of Streamlit so it can be tested.
+Scoring is left to engine.HybridRecommender: this module only passes it
+liked/disliked movies and a mask of allowed rows, then applies the one filter
+that needs the network (streaming) to what comes back. Kept free of Streamlit
+so it can be tested.
 """
 
 from __future__ import annotations
@@ -19,64 +19,63 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-import recommender
+from recommender import ROOT
 
-PROFILE_PATH = Path(os.getenv("PROFILE_PATH", recommender.ROOT / "data" / "user_profile.json"))
+PROFILE_PATH = Path(os.getenv("PROFILE_PATH", ROOT / "data" / "user_profile.json"))
 
-# How much each kind of signal counts in a personal recommendation.
-LOVED_WEIGHT = 1.0      # 5 stars, or picked in the "movies you liked" box
-LIKED_WEIGHT = 0.6      # 4 stars
-DISLIKED_WEIGHT = 0.5   # 1-2 stars, or picked in the "steer away from" box
+# Streaming checks need one network lookup per movie, so cap them.
+MAX_STREAMING_CHECKS = 200
 
 
 # --------------------------------------------------------------------------- #
-# The one place that talks to the recommender
+# Taking the top results, with the streaming filter applied
 # --------------------------------------------------------------------------- #
-def score_all(movies, model, labels):
-    """Similarity of every movie to the given ones, as an array aligned with `movies`.
+def take_top(fetch, top_n, streaming_check=None, providers=(), limit=None):
+    """Call `fetch(n) -> rows in ranked order` and keep the first `top_n`.
 
-    The given movies themselves get NaN. Returns None if none of the labels exist.
+    When streaming services are picked, rows are checked best first (in parallel
+    chunks) and `fetch` is asked for more until enough stream, the candidates run
+    out, or MAX_STREAMING_CHECKS lookups have been made.
     """
-    labels = [l for l in labels if l]
-    if not labels:
-        return None
-    recs = recommender.recommend(movies, *model, labels, top_n=len(movies))
-    if recs.empty:
-        return None
-    scores = np.full(len(movies), np.nan)
-    scores[movies.index.get_indexer(recs.index)] = recs["Score"].to_numpy(dtype=float)
-    return scores
+    if not providers or streaming_check is None:
+        return fetch(top_n)
+    n, results = max(top_n * 4, 40), {}  # row index -> streams on a picked service?
+    prefetch = getattr(streaming_check, "prefetch", None)
+    while True:
+        asked = min(n, MAX_STREAMING_CHECKS)
+        rows = fetch(asked)
+        fresh = rows[~rows.index.isin(list(results))]
+        for start in range(0, len(fresh), 40):
+            chunk = fresh.iloc[start:start + 40]
+            if prefetch:
+                prefetch(chunk)  # look the chunk up in parallel
+            for idx, row in chunk.iterrows():
+                results[idx] = bool(streaming_check(row))
+            # Rows keep the latest ranking; stop once the top_n streaming ones are known.
+            ok = rows[[results.get(i, False) for i in rows.index]]
+            if len(ok) >= top_n:
+                return ok.iloc[:top_n]
+        exhausted = len(rows) < asked or (limit is not None and len(rows) >= limit)
+        if exhausted or asked >= MAX_STREAMING_CHECKS:
+            return rows[[results.get(i, False) for i in rows.index]].iloc[:top_n]
+        n *= 3
 
 
-def _normalise(scores):
-    """Scale to 0..1 by the best match, so each set of movies counts on the same scale."""
-    finite = scores[np.isfinite(scores)]
-    top = finite.max() if len(finite) else 0
-    return np.clip(scores / top, 0, 1) if top > 0 else np.zeros_like(scores)
+def recommend_for(rec, liked, disliked=(), filters=None, top_n=10, exclude=None,
+                  streaming_check=None, diversity=0.3):
+    """Recommendations from several liked (and optionally disliked) movies, filtered.
 
-
-def combined_scores(movies, model, loved=(), liked=(), disliked=()):
-    """Blend similarity to several sets of movies: positive sets add, disliked subtracts.
-
-    Returns (scores, seen) where seen marks every input movie, so callers can drop them.
-    Scores are NaN for seen movies. Returns (None, seen) if there is no positive signal.
+    `rec` is an engine.HybridRecommender. Returns rows with Score and Reason.
     """
-    seen = movies["Label"].isin(set(loved) | set(liked) | set(disliked)).to_numpy()
-    total = np.zeros(len(movies))
-    weight = 0.0
-    for labels, w in ((loved, LOVED_WEIGHT), (liked, LIKED_WEIGHT)):
-        s = score_all(movies, model, list(labels))
-        if s is not None:
-            total += w * np.nan_to_num(_normalise(s))
-            weight += w
-    if not weight:
-        return None, seen
-    total /= weight
-    s = score_all(movies, model, list(disliked))
-    if s is not None:
-        total -= DISLIKED_WEIGHT * np.nan_to_num(_normalise(s))
-    total[seen] = np.nan
-    return total, seen
+    filters = filters or Filters()
+    mask = filter_mask(rec.movies, filters)
+    if exclude is not None:
+        mask &= ~np.asarray(exclude)
+
+    def fetch(n):
+        return rec.recommend(list(liked), list(disliked), top_n=n, mask=mask, diversity=diversity)
+
+    return take_top(fetch, top_n, streaming_check, filters.providers, limit=int(mask.sum()))
 
 
 # --------------------------------------------------------------------------- #
@@ -138,36 +137,23 @@ def filter_mask(movies, filters):
         mask &= movies["Language"].isin(filters.languages)
     if filters.min_votes:
         mask &= movies["Votes"].fillna(0) >= filters.min_votes
-    return mask.to_numpy()
+    return mask.to_numpy(copy=True)
 
 
-def pick_top(movies, scores, filters=None, top_n=10, exclude=None,
-             streaming_check=None, max_checks=200):
-    """The best-scoring rows that pass the filters, with a Score column.
-
-    `streaming_check(row) -> bool` is only called, best first, when filters
-    name streaming services, and at most `max_checks` times.
-    """
+def pick_top(movies, scores, filters=None, top_n=10, exclude=None, streaming_check=None):
+    """The best-scoring rows that pass the filters, with a Score column."""
     filters = filters or Filters()
     ok = filter_mask(movies, filters) & np.isfinite(scores)
     if exclude is not None:
         ok &= ~np.asarray(exclude)
     order = np.flatnonzero(ok)
     order = order[np.argsort(-scores[order], kind="stable")]
-    if filters.providers and streaming_check is not None:
-        kept = []
-        prefetch = getattr(streaming_check, "prefetch", None)
-        for start in range(0, min(len(order), max_checks), 40):
-            chunk = order[start:start + 40]
-            rows = movies.iloc[chunk]
-            if prefetch:
-                prefetch(rows)  # look the chunk up in parallel
-            kept += [pos for pos, (_, row) in zip(chunk, rows.iterrows(), strict=True) if streaming_check(row)]
-            if len(kept) >= top_n:
-                break
-        order = np.array(kept, dtype=int)
-    top = order[:top_n]
-    return movies.iloc[top].assign(Score=scores[top])
+
+    def fetch(n):
+        top = order[:n]
+        return movies.iloc[top].assign(Score=scores[top])
+
+    return take_top(fetch, top_n, streaming_check, filters.providers, limit=len(order))
 
 
 def quality_scores(movies):
@@ -314,11 +300,16 @@ class Profile:
         return mask
 
 
-def personal_recommendations(movies, model, profile, filters=None, top_n=10, streaming_check=None):
-    """Recommendations from everything the user has rated. Empty if nothing rated 4+."""
-    loved, liked, disliked = profile.rated_labels(movies)
-    scores, _ = combined_scores(movies, model, loved, liked, disliked)
-    if scores is None:
-        return movies.iloc[0:0].assign(Score=pd.Series(dtype=float))
-    return pick_top(movies, scores, filters, top_n, exclude=profile.seen_mask(movies),
-                    streaming_check=streaming_check)
+def personal_recommendations(rec, profile, filters=None, top_n=10, streaming_check=None,
+                             diversity=0.3):
+    """Recommendations from everything the user has rated. Empty if nothing rated 4+.
+
+    4 and 5 stars count as liked, 1 and 2 as disliked, 3 is neutral. Rated movies are left out.
+    """
+    loved, liked, disliked = profile.rated_labels(rec.movies)
+    if not (loved or liked):
+        return rec.movies.iloc[0:0].assign(Score=pd.Series(dtype=float))
+    # Five-star films go first: the engine explains each pick by its closest liked movie.
+    return recommend_for(rec, loved + liked, disliked, filters, top_n,
+                         exclude=profile.seen_mask(rec.movies), streaming_check=streaming_check,
+                         diversity=diversity)
