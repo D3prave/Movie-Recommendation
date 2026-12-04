@@ -181,18 +181,35 @@ class Profile:
     entry can still be shown if the catalogue changes.
     """
 
-    def __init__(self, path=PROFILE_PATH):
-        self.path = Path(path)
+    def __init__(self, path=PROFILE_PATH, text=None, on_save=None):
+        """Saved to a JSON file at `path`, or, with on_save, kept in memory: it starts
+        from `text` and every change calls on_save(json). The online app uses the
+        second form to keep each visitor's profile in their own browser."""
+        self.path = Path(path) if path is not None else None
+        self.on_save = on_save
         self.lock = threading.Lock()
         self.ratings: dict[str, dict] = {}
         self.watchlist: dict[str, dict] = {}
         self.settings: dict = {}
-        self.load()
+        if self.path is not None and on_save is None:
+            self.load()
+        else:
+            self.load_json(text)
 
     def load(self):
         try:
-            data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
+            text = self.path.read_text()
+        except OSError:
+            text = None
+        self.load_json(text)
+
+    def load_json(self, text):
+        """Replace the profile with a saved one. Bad or empty text gives an empty profile."""
+        try:
+            data = json.loads(text) if text else {}
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
             data = {}
         self.ratings = dict(data.get("ratings") or {})
         self.watchlist = dict(data.get("watchlist") or {})
@@ -204,6 +221,9 @@ class Profile:
                           indent=2, ensure_ascii=False)
 
     def save(self):
+        if self.on_save is not None:
+            self.on_save(self.to_json())
+            return
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")

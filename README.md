@@ -10,7 +10,7 @@ A Streamlit app that recommends movies from a catalogue of about 24,000 films (e
 - **Filters**: release year, genres, runtime, original language, minimum votes, and "only what I can stream" on your own services.
 - **Search in plain words**: "slow-burn sci-fi like Arrival", "feel-good 90s comedy", "korean thriller after 2010". The app shows how it read the query: seed movies, genres, decades, length, language and mood.
 - **Where to watch**: where each movie streams, rents or sells in your country (JustWatch data via TMDB).
-- **Ratings and watchlist**: rate any movie 1 to 5 stars and save films for later. The For you tab recommends from your ratings: 4 and 5 stars pull towards similar films, 1 and 2 stars push away. Export and import are on the My movies tab.
+- **Ratings and watchlist**: rate any movie 1 to 5 stars and save films for later. The For you tab recommends from your ratings: 4 and 5 stars pull towards similar films, 1 and 2 stars push away. On the public app each visitor's ratings stay in their own browser (localStorage), private to them; on your own computer they're saved in data/user_profile.json (set PROFILE_STORAGE=file or browser to override). Export and import are on the My movies tab.
 - **Top movies**: browse by genre, sorted by vote-weighted rating, votes or year.
 
 ## **🧠 How recommendations work**
@@ -91,7 +91,7 @@ It runs scripts/refresh_catalogue.sh, which uses the repo's .venv and logs to da
 | streamlit_app.py | The app |
 | engine.py | The hybrid recommender |
 | recommender.py | Loads either catalogue into the same columns; Top movies sorting |
-| features.py | Filters, ratings and watchlist |
+| features.py | Filters, ratings and watchlist (browser or file storage) |
 | nl_search.py | Reads plain-word searches (rule-based, no AI) |
 | watch_providers.py | Where-to-watch lookups via TMDB |
 | data_sync.py | Downloads and decrypts the published data |
