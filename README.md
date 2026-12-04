@@ -5,7 +5,11 @@ Built with Python and Streamlit.
 
 ## **🚀 Features**
 
-Personalized Recommendations: Select movies you've liked, and the app suggests similar movies.  
+Recommendations from several movies: pick as many as you liked, and optionally some you didn't, to steer away from similar films.  
+Filters: release year, genres, runtime, original language, minimum votes, and "only what I can stream" on your own services.  
+Where to watch: each movie shows where it streams, rents or sells in your country (JustWatch data via TMDB).  
+Ratings and watchlist: rate any movie 1-5 stars and save films for later. The For you tab recommends from your ratings (4-5 stars pull towards similar films, 1-2 stars push away). Saved locally in data/user_profile.json, with export and import.  
+Natural-language search: type things like "slow-burn sci-fi like Arrival", "feel-good 90s comedy" or "korean thriller after 2010".  
 Top Movies Browsing: Explore top-rated movies by genre, IMDb ratings, or meta scores.  
 Rich Information: View movie details, including genres, IMDb ratings, meta scores, and overviews.  
 Visual Appeal: Displays movie posters fetched from TMDB.
@@ -61,7 +65,7 @@ To run it automatically on a Mac (launchd runs a missed job when the Mac wakes u
 It runs daily at 04:30 through scripts/refresh_catalogue.sh, which uses the repo's .venv when there is one and appends to data/refresh.log. Test it right away with launchctl start com.movierecommendation.refresh, and turn it off with launchctl unload on the same path.  
 On Linux, use cron instead: 30 4 * * * /path/to/Movie-Recommendation/scripts/refresh_catalogue.sh
 
-With the TMDB catalogue, posters come straight from the data, so the app makes no API calls while running and needs no key.
+With the TMDB catalogue, posters come straight from the data, so the key is only needed at run time for where-to-watch lookups.
 
 TMDB data is free for non-commercial use with attribution, which the app shows in its footer. This product uses the TMDB API but is not endorsed or certified by TMDB.
 
@@ -94,9 +98,18 @@ The tests use a synthetic catalogue and a fake TMDB client, so they need no API 
 ## **📖 Usage**
 
 1. Recommendations Tab  
-- Select/Type in movies you've liked from the dropdown.  
+- Select/Type in one or more movies you've liked; optionally add some to steer away from.  
+- Open Filters to narrow by year, genre, runtime, language or your streaming services.  
 - Click Get Recommendations to see similar movies with their details and posters.
-2. Top Movies Tab  
+2. Search Tab  
+- Describe what you want in plain words. The app shows how it read your query: seed movies ("like Heat"), genres, decades ("90s", "after 2010"), length ("short", "under 2 hours"), language ("korean", "foreign") and moods ("slow-burn", "feel-good", "mind-bending").  
+3. For you Tab  
+- Personal picks from the stars you've given. Rate movies on any card first.
+4. My movies Tab  
+- Your watchlist and ratings, plus profile backup and import.
+5. Sidebar  
+- Choose your country and streaming services (needs TMDB_API_KEY and the TMDB catalogue). Set TMDB_REGION in .env to change the default country.
+6. Top Movies Tab  
 - Browse top-rated movies by genre.  
 - Sort movies by IMDb ratings or meta scores.  
 - Adjust the number of movies displayed (10, 50, or 100).
@@ -107,7 +120,8 @@ Check out the working app here: [Movie Recommendation System](https://movie-reco
 
 ## **🌐 TMDB API Integration**
 
-Posters are fetched using the TMDB API. Ensure you have a valid TMDB API key in the .env file.
+Posters are fetched using the TMDB API. Ensure you have a valid TMDB API key in the .env file.  
+Where-to-watch data also comes from the TMDB API (it is supplied by JustWatch, which the app credits next to it). Lookups happen live and are cached for a day.
 
 ## **🛡️ License**
 
