@@ -5,4 +5,7 @@ extend-exclude = ["*.ipynb"]
 
 [lint]
 select = ["E4", "E7", "E9", "F", "B"]
-ignore = ["E741"]  # short names like `l` are fine in small comprehensions
+ignore = [
+    "E741",  # short names like `l` are fine in small comprehensions
+    "B905",  # zip() without strict=: style, not a bug here
+]
