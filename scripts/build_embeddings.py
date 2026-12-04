@@ -26,7 +26,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from engine import DEFAULT_MODEL, EMBEDDINGS_PATH, embedding_texts, movie_keys, save_npz, text_hash  # noqa: E402
+from engine import DEFAULT_MODEL, DOC_PREFIXES, EMBEDDINGS_PATH, embedding_texts, movie_keys, save_npz, text_hash  # noqa: E402
 from recommender import load_movies  # noqa: E402
 
 
@@ -47,8 +47,10 @@ def default_encoder(model_name: str, batch_size: int, device: str | None):
         sys.exit("sentence-transformers is not installed: pip install -r requirements-ml.txt")
     model = SentenceTransformer(model_name, device=device)
 
+    prefix = DOC_PREFIXES.get(model_name, "")
+
     def encode(texts: list[str]) -> np.ndarray:
-        return model.encode(texts, batch_size=batch_size, normalize_embeddings=True,
+        return model.encode([prefix + t for t in texts], batch_size=batch_size, normalize_embeddings=True,
                             show_progress_bar=True, convert_to_numpy=True)
 
     return encode
