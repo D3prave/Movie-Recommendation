@@ -162,7 +162,7 @@ def pick_top(movies, scores, filters=None, top_n=10, exclude=None,
             rows = movies.iloc[chunk]
             if prefetch:
                 prefetch(rows)  # look the chunk up in parallel
-            kept += [pos for pos, (_, row) in zip(chunk, rows.iterrows()) if streaming_check(row)]
+            kept += [pos for pos, (_, row) in zip(chunk, rows.iterrows(), strict=True) if streaming_check(row)]
             if len(kept) >= top_n:
                 break
         order = np.array(kept, dtype=int)
