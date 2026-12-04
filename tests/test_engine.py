@@ -15,7 +15,7 @@ import build_catalogue as bc  # noqa: E402
 import build_cf  # noqa: E402
 import build_embeddings  # noqa: E402
 import engine  # noqa: E402
-from engine import HybridRecommender, VectorIndex, franchise_key, mmr  # noqa: E402
+from engine import HybridRecommender, VectorIndex, franchise_groups, franchise_key, mmr  # noqa: E402
 from recommender import LEGACY_PATH, load_movies  # noqa: E402
 from synthetic import fake_details  # noqa: E402
 
@@ -236,3 +236,33 @@ def test_franchise_key():
     assert franchise_key("The Godfather: Part II") == franchise_key("The Godfather")
     assert franchise_key("Rocky IV") == "rocky"
     assert franchise_key("Alien") != franchise_key("Arrival")
+
+
+def test_each_liked_movie_gets_picks(legacy):
+    movies, rec = legacy
+    liked = [label(movies, "The Dark Knight"), label(movies, "La La Land")]
+    recs = rec.recommend(liked, top_n=10)
+    counts = recs["Because_Of"].value_counts()
+    assert set(counts.index) == set(liked) and counts.min() >= 3
+
+
+def test_franchise_groups_merge_spinoffs():
+    keys = np.array(["toy story", "toy story of terror", "toy story that time forgot", "cars"])
+    groups = franchise_groups(keys)
+    assert list(groups) == ["toy story"] * 3 + ["cars"]
+    assert franchise_groups(np.array(["toy story that time forgot"]), ["toy story"])[0] == "toy story"
+
+
+def test_shorts_only_for_short_seeds(legacy):
+    movies, _ = legacy
+    movies = movies.assign(Runtime=np.where(movies["Title"] == "Toy Story 2", 22, 100))
+    rec = HybridRecommender.load(movies, data_dir="/nonexistent")
+    recs = rec.recommend([label(movies, "Toy Story")], top_n=10)
+    assert "Toy Story 2" not in set(recs["Title"])
+
+
+def test_keyword_hits_dont_drown_meaning(full):
+    _, rec, _, _ = full
+    # "cake" is a rare exact word in one plot; the rest of the query is about meaning.
+    hits = rec.search("cake linguist deciphers alien language translator orbit", top_n=3)
+    assert {"Signal", "The Tongue of Stars"} <= set(hits["Title"])
