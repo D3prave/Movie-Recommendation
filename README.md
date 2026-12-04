@@ -27,15 +27,25 @@ Install Dependencies: Install the required Python libraries:
 Set Up TMDB API Key:  
 - Create a .env file in the Movie-Recommendation directory
 - Add your TMDB API key to the .env file: (see .env.example)
+- Without a key, the app falls back to the smaller posters included in the dataset.
 
 Run the Application: Launch the Streamlit app with:
 - streamlit run streamlit_app.py
 
 ## **🗂️ Data Files**
 
-movies.csv: Contains the list of movies used for recommendations.  
-imdb_top_1000.csv: Contains detailed information about top-rated movies.  
-combined_similarity.pkl: Precomputed similarity matrix for recommendations.  
+imdb_top_1000.csv: The movie catalogue (IMDb top 1000).  
+
+## **🧠 How recommendations work**
+
+recommender.py builds TF-IDF features from each movie's genres, overview, director and top four stars when the app starts.  
+For the movies you pick, it averages their content similarity to every other movie and lifts the score by up to 15% for higher IMDb ratings.  
+Similarity is computed only for your picks, so no precomputed matrix is stored.  
+
+## **🧪 Tests**
+
+- pip install -r requirements-dev.txt
+- pytest
 
 ## **📖 Usage**
 
