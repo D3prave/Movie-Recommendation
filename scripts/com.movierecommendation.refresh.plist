@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd job: refresh the TMDB catalogue every day at 04:30.
+  If the Mac is asleep then, launchd runs it when the Mac wakes.
+  Replace REPO_PATH with the full path of your clone, then see the README.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.movierecommendation.refresh</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>REPO_PATH/scripts/refresh_catalogue.sh</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>/tmp/movierecommendation-refresh.err</string>
+</dict>
+</plist>
