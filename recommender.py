@@ -28,7 +28,7 @@ QUALITY_WEIGHT = 0.15
 COLUMNS = [
     "Title", "Year", "Label", "Genre", "Overview", "Director", "Stars", "Keywords",
     "Rating", "Votes", "Meta_score", "Popularity", "Poster_URL",
-    "TMDB_ID",
+    "TMDB_ID", "Runtime", "Language",
 ]
 
 
@@ -66,6 +66,9 @@ def load_legacy(path=LEGACY_PATH):
         "Popularity": raw["No_of_Votes"].astype(float),
         "Poster_URL": raw["Poster_Link"],
         "TMDB_ID": pd.array([pd.NA] * len(raw), dtype="Int64"),
+        "Runtime": pd.to_numeric(raw["Runtime"].astype(str).str.extract(r"(\d+)")[0],
+                                 errors="coerce").astype("Int64"),
+        "Language": "",
     }).reset_index(drop=True)
     return _add_labels(df)[COLUMNS]
 
@@ -92,6 +95,8 @@ def load_catalogue(path=CATALOGUE_PATH):
         "Poster_URL": np.where(raw["poster_path"] != "",
                                TMDB_IMAGE_BASE_URL + raw["poster_path"], None),
         "TMDB_ID": raw["tmdb_id"].astype("Int64"),
+        "Runtime": raw["runtime"].astype("Int64"),
+        "Language": raw["original_language"].fillna(""),
     }).reset_index(drop=True)
     return _add_labels(df)[COLUMNS]
 
