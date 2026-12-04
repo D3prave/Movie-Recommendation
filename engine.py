@@ -50,6 +50,16 @@ POPULARITY_BOOST = 0.12   # the most-voted film gets +0.12 (log scale), so obscu
                           # near-duplicates don't crowd out the films people know
 SHORT_FILM_MINUTES = 40   # with a Runtime column, shorts only appear for short seeds
 DISLIKE_PENALTY = 0.6     # how strongly similarity to a disliked film counts against
+SEARCH_TEXT_WEIGHT = 0.15  # keyword share of free-text search when embeddings exist
+# TMDB tags tone with keywords like "bold" or "complex"; they read oddly as "themes".
+TONE_KEYWORDS = frozenset("""
+admiring adoring amused angry anxious appreciative approving audacious awestruck bold
+cautionary celebratory cheerful complex compassionate critical defiant dignified
+disheartening dramatic earnest empathetic enchant exhilarated familiar frantic hopeful
+horrified incredulous inspirational intense joyful joyous loving melancholy mean
+playful provocative reflective respectful sad sarcastic satirical sentimental somber
+suspenseful sympathetic tense thoughtful thrilling tragic vibrant whimsical witty
+""".split())
 RETRIEVE_PER_SEED = 300   # candidates fetched from each index per liked movie
 EXACT_LIMIT = 30_000      # filtered sets up to this size are scored exhaustively
 
@@ -508,7 +518,8 @@ class HybridRecommender:
         cf = parts.get("cf")
         if cf is not None and not np.isnan(cf) and cf > 0.6:
             reasons.append("popular with people who liked it")
-        keywords = [k for k in self._keywords[row] if k in set(self._keywords[seed])]
+        keywords = [k for k in self._keywords[row]
+                    if k in set(self._keywords[seed]) and k.lower() not in TONE_KEYWORDS]
         if keywords:
             reasons.append("themes: " + ", ".join(keywords[:3]))
         emb = parts.get("emb")
@@ -552,14 +563,15 @@ class HybridRecommender:
         weight = 0.0
         if self.vectorizer is not None:
             text_sim = np.asarray((self.vectorizer.transform([text]) @ self.tfidf.T).todense()).ravel()
-            total += 0.3 * _scale(text_sim, allowed)[0]
-            weight += 0.3
+            w = SEARCH_TEXT_WEIGHT if self.encoder is not None else 1.0
+            total += w * _scale(text_sim, allowed)[0]
+            weight += w
         if self.encoder is not None:
             _, vec = self.encode_query(text)
             sig = self.signals["emb"]
             emb_sim = sig.index.similarity(vec)[0]
-            total += 0.7 * _scale(emb_sim, allowed & sig.present)[0]
-            weight += 0.7
+            total += (1 - SEARCH_TEXT_WEIGHT) * _scale(emb_sim, allowed & sig.present)[0]
+            weight += 1 - SEARCH_TEXT_WEIGHT
         if weight == 0:
             return self._empty().drop(columns=["Because_Of", "Reason"])
         score = total / weight + self.prior
