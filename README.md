@@ -8,7 +8,7 @@ Built with Python and Streamlit.
 Recommendations from several movies: pick as many as you liked, and optionally some you didn't, to steer away from similar films.  
 Filters: release year, genres, runtime, original language, minimum votes, and "only what I can stream" on your own services.  
 Where to watch: each movie shows where it streams, rents or sells in your country (JustWatch data via TMDB).  
-Ratings and watchlist: rate any movie 1-5 stars and save films for later. The For you tab recommends from your ratings (4-5 stars pull towards similar films, 1-2 stars push away). Saved locally in data/user_profile.json, with export and import.  
+Ratings and watchlist: rate any movie 1-5 stars and save films for later. The For you tab recommends from your ratings (4-5 stars pull towards similar films, 1-2 stars push away). On your own computer they're saved in data/user_profile.json; on the public app each visitor's profile stays in their own browser (localStorage), private to them. Set PROFILE_STORAGE=file or browser to override. Export and import work in both.  
 Natural-language search: type things like "slow-burn sci-fi like Arrival", "feel-good 90s comedy" or "korean thriller after 2010".  
 Top Movies Browsing: Explore top-rated movies by genre, IMDb ratings, or meta scores.  
 Rich Information: View movie details, including genres, IMDb ratings, meta scores, and overviews.  
