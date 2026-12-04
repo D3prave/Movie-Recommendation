@@ -58,7 +58,7 @@ engine.py's HybridRecommender scores every candidate against the movies you pick
 - Exact overlaps (30%): the TF-IDF model from recommender.py, which catches the same director, the same actors and shared keywords. Always on.
 - People who liked X also liked Y (25%): item factors learned from MovieLens ratings. Precomputed into data/cf.npz.
 
-Signals that haven't been built are simply skipped, so with neither file the app runs on TF-IDF alone, as before. A small boost goes to better-rated films (weighted by vote count). With several picks, a movie gets credit both for fitting all of them and for strongly matching any one, so mixed tastes aren't averaged into mush. Movies you mark as disliked push similar films down.
+Each signal is scaled per liked movie so its median candidate scores 0 and its best match 1, which keeps a rare exact keyword from drowning out meaning. Signals that haven't been built are simply skipped, so with neither file the app runs on TF-IDF alone, as before. Small boosts go to better-rated and more-voted films, so obscure near-duplicates don't crowd out the films people know, and short films only appear when you picked one. With several picks, a movie gets credit both for fitting all of them and for strongly matching any one, and no single pick may claim more than its share of the list, so mixed tastes all show up. Movies you mark as disliked push similar films down.
 
 Candidates come from a vector index (FAISS when installed, NumPy otherwise; exact search up to 250k movies, HNSW above), then the top of the list is reranked for variety (maximal marginal relevance, at most two films per franchise), and each pick gets a one-line reason such as "Like Arrival: same director (Denis Villeneuve); themes: alien contact".
 
