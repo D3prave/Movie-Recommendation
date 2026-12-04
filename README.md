@@ -34,14 +34,14 @@ Run the Application: Launch the Streamlit app with:
 
 ## **🗂️ Data Files**
 
-data/movies.parquet: The full catalogue, built from TMDB (tens of thousands of movies). Used when present.  
+data/movies.parquet: The full catalogue, built from TMDB (about 24k movies at 100+ votes). Git-ignored: build it locally. Used when present.  
 imdb_top_1000.csv: The original IMDb top 1000. Used as a fallback when data/movies.parquet hasn't been built.  
 
 ## **📦 Building the big catalogue**
 
 The catalogue is built from the TMDB API with your own key (the same one used for posters):  
 - python scripts/build_catalogue.py  
-  (every movie with at least 100 TMDB votes, an estimated 20–30k films; expect roughly 15–30 minutes)
+  (every movie with at least 100 TMDB votes, about 24k films; took about 19 minutes on a MacBook)
 - python scripts/build_catalogue.py --min-votes 500 for a smaller, better-known set
 - python scripts/build_catalogue.py --max-movies 2000 for a quick test build
 
