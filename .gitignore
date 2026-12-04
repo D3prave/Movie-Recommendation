@@ -9,3 +9,7 @@ __pycache__/
 data/cache/
 # Built by scripts/build_catalogue.py; kept local (TMDB data)
 data/movies.parquet
+# Built by scripts/build_cf.py; kept local
+data/cf.npz
+data/*.tmp.npz
+data/movielens/

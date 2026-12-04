@@ -67,9 +67,21 @@ TMDB data is free for non-commercial use with attribution, which the app shows i
 
 ## **🧠 How recommendations work**
 
-recommender.py builds TF-IDF features from each movie's genres, keywords (TMDB catalogue only), overview, director and top four stars when the app starts.  
-For the movies you pick, it averages their content similarity to every other movie and lifts the score by up to 15% for higher ratings. Ratings are weighted by vote count (IMDb's Bayesian formula), so a 9.5 from 120 votes doesn't beat an 8.6 from two million.  
-Similarity is computed only for your picks, so no precomputed matrix is stored.  
+engine.py's HybridRecommender scores every candidate against the movies you picked with up to three signals, mixed by weight:
+
+- Exact overlaps (45%): TF-IDF over genres, keywords, plot, director and top cast, which catches the same director, the same actors and shared keywords.
+- Themes (25%): the same TF-IDF compressed into 150 latent topics (LSA), so films about similar things match without sharing exact words. Computed in a couple of seconds at startup; no model or download.
+- People who liked X also liked Y (30%): item factors learned from MovieLens ratings, loaded from data/cf.npz when it exists.
+
+Each signal is scaled per liked movie so its median candidate scores 0 and its best match 1, which keeps one rare keyword from dominating. Small boosts go to better-rated and more-voted films, so obscure near-duplicates don't crowd out the films people know, and short films only appear when you picked one. With several picks, a movie gets credit both for fitting all of them and for strongly matching any one, and no single pick may claim more than its share of the list. Movies you mark as disliked push similar films down.
+
+Candidates come from a vector index (NumPy, or FAISS if you pip install faiss-cpu), then the top of the list is reranked for variety (maximal marginal relevance, at most two films per franchise), and each pick gets a one-line reason such as "Like Arrival: same director (Denis Villeneuve); themes: alien contact".
+
+## **⚡ Building the ratings factors (optional)**
+
+- python scripts/build_cf.py: downloads MovieLens 32M (~240 MB, 1.1 GB unpacked) to data/movielens/ and factorises it in a few minutes, writing data/cf.npz (~3 MB). --dataset ml-latest-small is a quick 100k-rating test. data/movielens/ can be deleted afterwards.
+
+MovieLens data is provided by GroupLens for non-commercial use and may not be redistributed, which is why neither the download nor data/cf.npz is committed. F. Maxwell Harper and Joseph A. Konstan. 2015. The MovieLens Datasets: History and Context. ACM TiiS 5, 4.
 
 ## **🧪 Tests**
 
