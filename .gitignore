@@ -4,3 +4,5 @@ app.py
 __pycache__/
 .pytest_cache/
 data/cache/
+# Built by scripts/build_catalogue.py; kept local (TMDB data)
+data/movies.parquet
