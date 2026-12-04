@@ -6,3 +6,5 @@ __pycache__/
 data/cache/
 # Built by scripts/build_catalogue.py; kept local (TMDB data)
 data/movies.parquet
+data/refresh.log
+data/*.tmp
