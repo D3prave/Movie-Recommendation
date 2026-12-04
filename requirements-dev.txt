@@ -1,4 +1,5 @@
 pytest>=8
+ruff
 # Only needed to run the original exploration notebook
 jupyter
 matplotlib
