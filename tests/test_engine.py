@@ -4,7 +4,6 @@ import sys
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.feature_extraction.text import HashingVectorizer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -13,28 +12,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import build_catalogue as bc  # noqa: E402
 import build_cf  # noqa: E402
-import build_embeddings  # noqa: E402
 import engine  # noqa: E402
 from engine import HybridRecommender, VectorIndex, franchise_groups, franchise_key, mmr  # noqa: E402
 from recommender import LEGACY_PATH, load_movies  # noqa: E402
 from synthetic import fake_details  # noqa: E402
-
-
-class FakeEncoder:
-    """Stands in for a sentence model: hashed bag of words, randomly projected."""
-
-    def __init__(self, dim=48):
-        self.hasher = HashingVectorizer(n_features=2 ** 12, alternate_sign=False, norm="l2",
-                                        stop_words="english")
-        self.proj = np.random.default_rng(0).normal(size=(2 ** 12, dim)).astype(np.float32)
-        self.calls = 0
-
-    def __call__(self, texts):
-        self.calls += len(texts)
-        return np.asarray(self.hasher.transform(texts) @ self.proj, dtype=np.float32)
-
-    def encode(self, texts, normalize_embeddings=True):
-        return self(texts)
 
 
 # --------------------------------------------------------------------------- #
@@ -52,7 +33,8 @@ def label(movies, title):
 
 def test_text_only_fallback(legacy):
     movies, rec = legacy
-    assert rec.describe() == {"movies": 1000, "text": 1.0}
+    info = rec.describe()
+    assert info["text"] == 1.0 and info["topic"] == 1.0 and "cf" not in info
     liked = [label(movies, "Alien"), label(movies, "The Dark Knight")]
     recs = rec.recommend(liked, top_n=10)
     assert len(recs) == 10
@@ -101,16 +83,17 @@ def test_unknown_and_empty(legacy):
     assert {"Score", "Reason", "Because_Of"} <= set(rec.recommend([]).columns)
 
 
-def test_text_search_without_model(legacy):
+def test_text_search(legacy):
     _, rec = legacy
-    kind, _ = rec.encode_query("space")
-    assert kind == "text"
+    kind, vec = rec.encode_query("space")
+    assert kind == "topic" and np.isclose(np.linalg.norm(vec), 1, atol=1e-4)
+    assert rec.search("zzzz qqqq").empty
     hits = rec.search("astronauts stranded in space", top_n=5)
     assert len(hits) == 5 and hits["Score"].is_monotonic_decreasing
 
 
 # --------------------------------------------------------------------------- #
-# A TMDB-format catalogue with embeddings and MovieLens factors
+# A TMDB-format catalogue with MovieLens factors
 # --------------------------------------------------------------------------- #
 @pytest.fixture(scope="module")
 def full(tmp_path_factory):
@@ -139,10 +122,6 @@ def full(tmp_path_factory):
     bc.to_frame(details).to_parquet(catalogue, index=False)
     movies = load_movies(catalogue)
 
-    encoder = FakeEncoder()
-    arrays = build_embeddings.build(movies, encoder, "fake-model", {})
-    engine.save_npz(tmp / "embeddings.npz", **arrays)
-
     # Ratings: fans of Signal also love Unrelated Hit (a CF-only link), everyone else is noise.
     rng = np.random.default_rng(1)
     rows = []
@@ -159,19 +138,18 @@ def full(tmp_path_factory):
     tmdb_ids, factors, counts = build_cf.item_factors(ratings, links, dims=16, min_item_ratings=3)
     engine.save_npz(tmp / "cf.npz", tmdb_ids=tmdb_ids, factors=factors, counts=counts)
 
-    rec = HybridRecommender.load(movies, data_dir=tmp, encoder=encoder)
-    return movies, rec, encoder, tmp
+    rec = HybridRecommender.load(movies, data_dir=tmp)
+    return movies, rec, tmp
 
 
 def test_loads_all_signals(full):
-    movies, rec, _, _ = full
+    movies, rec, _ = full
     info = rec.describe()
-    assert info["emb"] == 1.0 and info["cf"] > 0.9
-    assert info["model"] == "fake-model"
+    assert info["topic"] == 1.0 and info["cf"] > 0.9
 
 
 def test_hybrid_finds_meaning_and_cf_links(full):
-    movies, rec, _, _ = full
+    movies, rec, _ = full
     recs = rec.recommend(["Signal (2016)"], top_n=5)
     titles = recs["Title"].tolist()
     assert "The Tongue of Stars" in titles[:2]
@@ -181,33 +159,19 @@ def test_hybrid_finds_meaning_and_cf_links(full):
     assert "Pastry Wars" not in titles
 
 
+def test_search_finds_described_films(full):
+    _, rec, _ = full
+    hits = rec.search("a linguist talks to aliens", top_n=3)
+    assert {"Signal", "The Tongue of Stars"} & set(hits["Title"])
+
+
 def test_retrieval_path_matches_exhaustive(full, monkeypatch):
-    movies, rec, _, _ = full
+    movies, rec, _ = full
     exact = rec.recommend(["Signal (2016)"], top_n=8, diversity=0)
     monkeypatch.setattr(engine, "EXACT_LIMIT", 10)
     monkeypatch.setattr(engine, "RETRIEVE_PER_SEED", 200)
     retrieved = rec.recommend(["Signal (2016)"], top_n=8, diversity=0)
     assert retrieved["Title"].tolist()[:3] == exact["Title"].tolist()[:3]
-
-
-def test_semantic_search(full):
-    _, rec, _, _ = full
-    kind, vec = rec.encode_query("alien language")
-    assert kind == "emb" and np.isclose(np.linalg.norm(vec), 1, atol=1e-4)
-    hits = rec.search("a linguist talks to aliens", top_n=3)
-    assert {"Signal", "The Tongue of Stars"} & set(hits["Title"])
-
-
-def test_incremental_embedding_rebuild(full):
-    movies, _, _, tmp = full
-    previous = build_embeddings.load_previous(tmp / "embeddings.npz", "fake-model")
-    changed = movies.copy()
-    changed.loc[changed["Title"] == "Pastry Wars", "Overview"] = "A brand new plot."
-    encoder = FakeEncoder()
-    arrays = build_embeddings.build(changed, encoder, "fake-model", previous)
-    assert encoder.calls == 1
-    assert len(arrays["keys"]) == len(movies)
-    assert build_embeddings.load_previous(tmp / "embeddings.npz", "other-model") == {}
 
 
 # --------------------------------------------------------------------------- #
@@ -262,7 +226,7 @@ def test_shorts_only_for_short_seeds(legacy):
 
 
 def test_keyword_hits_dont_drown_meaning(full):
-    _, rec, _, _ = full
+    _, rec, _ = full
     # "cake" is a rare exact word in one plot; the rest of the query is about meaning.
     hits = rec.search("cake linguist deciphers alien language translator orbit", top_n=3)
     assert {"Signal", "The Tongue of Stars"} <= set(hits["Title"])

@@ -52,27 +52,21 @@ TMDB data is free for non-commercial use with attribution, which the app shows i
 
 ## **🧠 How recommendations work**
 
-engine.py's HybridRecommender scores every candidate against the movies you picked with up to three signals, each turned into a z-score and mixed by weight:
+engine.py's HybridRecommender scores every candidate against the movies you picked with up to three signals, mixed by weight:
 
-- Meaning (45%): sentence embeddings of each movie's title, genres, director, top cast, keywords and plot, so "a linguist talks to aliens" matches films about first contact even with no shared words. Precomputed into data/embeddings.npz.
-- Exact overlaps (30%): the TF-IDF model from recommender.py, which catches the same director, the same actors and shared keywords. Always on.
-- People who liked X also liked Y (25%): item factors learned from MovieLens ratings. Precomputed into data/cf.npz.
+- Exact overlaps (45%): TF-IDF over genres, keywords, plot, director and top cast, which catches the same director, the same actors and shared keywords.
+- Themes (25%): the same TF-IDF compressed into 150 latent topics (LSA), so films about similar things match without sharing exact words. Computed in a couple of seconds at startup; no model or download.
+- People who liked X also liked Y (30%): item factors learned from MovieLens ratings, loaded from data/cf.npz when it exists.
 
-Each signal is scaled per liked movie so its median candidate scores 0 and its best match 1, which keeps a rare exact keyword from drowning out meaning. Signals that haven't been built are simply skipped, so with neither file the app runs on TF-IDF alone, as before. Small boosts go to better-rated and more-voted films, so obscure near-duplicates don't crowd out the films people know, and short films only appear when you picked one. With several picks, a movie gets credit both for fitting all of them and for strongly matching any one, and no single pick may claim more than its share of the list, so mixed tastes all show up. Movies you mark as disliked push similar films down.
+Each signal is scaled per liked movie so its median candidate scores 0 and its best match 1, which keeps one rare keyword from dominating. Small boosts go to better-rated and more-voted films, so obscure near-duplicates don't crowd out the films people know, and short films only appear when you picked one. With several picks, a movie gets credit both for fitting all of them and for strongly matching any one, and no single pick may claim more than its share of the list. Movies you mark as disliked push similar films down.
 
-Candidates come from a vector index (FAISS when installed, NumPy otherwise; exact search up to 250k movies, HNSW above), then the top of the list is reranked for variety (maximal marginal relevance, at most two films per franchise), and each pick gets a one-line reason such as "Like Arrival: same director (Denis Villeneuve); themes: alien contact".
+Candidates come from a vector index (NumPy, or FAISS if you pip install faiss-cpu), then the top of the list is reranked for variety (maximal marginal relevance, at most two films per franchise), and each pick gets a one-line reason such as "Like Arrival: same director (Denis Villeneuve); themes: alien contact".
 
-## **⚡ Building embeddings and ratings factors (optional)**
+## **⚡ Building the ratings factors (optional)**
 
-Both are built once on your machine after the catalogue, and git-ignored:
+- python scripts/build_cf.py: downloads MovieLens 32M (~240 MB, 1.1 GB unpacked) to data/movielens/ and factorises it in a few minutes, writing data/cf.npz (~3 MB). --dataset ml-latest-small is a quick 100k-rating test. data/movielens/ can be deleted afterwards.
 
-- pip install -r requirements-ml.txt (sentence-transformers and faiss-cpu)
-- python scripts/build_embeddings.py: downloads a small model (~90 MB) from Hugging Face on first run, then encodes every movie (a few minutes on a laptop CPU). Reruns only re-encode movies whose text changed. Use --model to try another sentence-transformers model and --device mps on Apple Silicon.
-- python scripts/build_cf.py: downloads MovieLens 32M (~240 MB) to data/movielens/ and factorises it (a few minutes). --dataset ml-latest-small is a quick 100k-rating test.
-
-The app itself only needs requirements.txt to use these files; sentence-transformers is only loaded for free-text search.
-
-MovieLens data is provided by GroupLens for non-commercial use and may not be redistributed, which is why neither the download nor the derived data/cf.npz is committed. F. Maxwell Harper and Joseph A. Konstan. 2015. The MovieLens Datasets: History and Context. ACM TiiS 5, 4.
+MovieLens data is provided by GroupLens for non-commercial use and may not be redistributed, which is why neither the download nor data/cf.npz is committed. F. Maxwell Harper and Joseph A. Konstan. 2015. The MovieLens Datasets: History and Context. ACM TiiS 5, 4.
 
 ## **🧪 Tests**
 
