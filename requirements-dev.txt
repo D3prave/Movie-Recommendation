@@ -1,0 +1,6 @@
+pytest>=8
+# Only needed to run the original exploration notebook
+jupyter
+matplotlib
+seaborn
+nltk
