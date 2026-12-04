@@ -52,9 +52,27 @@ TMDB data is free for non-commercial use with attribution, which the app shows i
 
 ## **🧠 How recommendations work**
 
-recommender.py builds TF-IDF features from each movie's genres, keywords (TMDB catalogue only), overview, director and top four stars when the app starts.  
-For the movies you pick, it averages their content similarity to every other movie and lifts the score by up to 15% for higher ratings. Ratings are weighted by vote count (IMDb's Bayesian formula), so a 9.5 from 120 votes doesn't beat an 8.6 from two million.  
-Similarity is computed only for your picks, so no precomputed matrix is stored.  
+engine.py's HybridRecommender scores every candidate against the movies you picked with up to three signals, each turned into a z-score and mixed by weight:
+
+- Meaning (45%): sentence embeddings of each movie's title, genres, director, top cast, keywords and plot, so "a linguist talks to aliens" matches films about first contact even with no shared words. Precomputed into data/embeddings.npz.
+- Exact overlaps (30%): the TF-IDF model from recommender.py, which catches the same director, the same actors and shared keywords. Always on.
+- People who liked X also liked Y (25%): item factors learned from MovieLens ratings. Precomputed into data/cf.npz.
+
+Signals that haven't been built are simply skipped, so with neither file the app runs on TF-IDF alone, as before. A small boost goes to better-rated films (weighted by vote count). With several picks, a movie gets credit both for fitting all of them and for strongly matching any one, so mixed tastes aren't averaged into mush. Movies you mark as disliked push similar films down.
+
+Candidates come from a vector index (FAISS when installed, NumPy otherwise; exact search up to 250k movies, HNSW above), then the top of the list is reranked for variety (maximal marginal relevance, at most two films per franchise), and each pick gets a one-line reason such as "Like Arrival: same director (Denis Villeneuve); themes: alien contact".
+
+## **⚡ Building embeddings and ratings factors (optional)**
+
+Both are built once on your machine after the catalogue, and git-ignored:
+
+- pip install -r requirements-ml.txt (sentence-transformers and faiss-cpu)
+- python scripts/build_embeddings.py: downloads a small model (~90 MB) from Hugging Face on first run, then encodes every movie (a few minutes on a laptop CPU). Reruns only re-encode movies whose text changed. Use --model to try another sentence-transformers model and --device mps on Apple Silicon.
+- python scripts/build_cf.py: downloads MovieLens 32M (~240 MB) to data/movielens/ and factorises it (a few minutes). --dataset ml-latest-small is a quick 100k-rating test.
+
+The app itself only needs requirements.txt to use these files; sentence-transformers is only loaded for free-text search.
+
+MovieLens data is provided by GroupLens for non-commercial use and may not be redistributed, which is why neither the download nor the derived data/cf.npz is committed. F. Maxwell Harper and Joseph A. Konstan. 2015. The MovieLens Datasets: History and Context. ACM TiiS 5, 4.
 
 ## **🧪 Tests**
 

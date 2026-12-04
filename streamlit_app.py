@@ -5,14 +5,13 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
+from engine import HybridRecommender
 from recommender import (
     CATALOGUE_PATH,
     TMDB_IMAGE_BASE_URL,
     all_genres,
-    build_model,
     filter_and_sort,
     load_movies,
-    recommend,
 )
 
 load_dotenv()
@@ -29,8 +28,9 @@ def get_movies():
 
 
 @st.cache_resource
-def get_model(movies):
-    return build_model(movies)
+def get_recommender(movies):
+    # Uses data/embeddings.npz and data/cf.npz when they have been built (see README).
+    return HybridRecommender.load(movies)
 
 
 @st.cache_data
@@ -75,7 +75,7 @@ def fmt(value, digits=1):
     return "–" if pd.isna(value) else f"{value:.{digits}f}"
 
 
-def movie_card(row):
+def movie_card(row, reason=None):
     left, right = st.columns([1, 4])
     with left:
         url = poster_url(row)
@@ -91,6 +91,8 @@ def movie_card(row):
             f"**{RATING_NAME}:** {fmt(row['Rating'])}{votes}{meta} · "
             f"**Genre:** {row['Genre']} · **Director:** {row['Director'] or '–'}"
         )
+        if reason:
+            st.caption(f"💡 {reason}")
         st.write(row["Overview"])
     st.divider()
 
@@ -100,7 +102,7 @@ def reset_page():
 
 
 movies = get_movies()
-tfidf, quality = get_model(movies)
+recommender = get_recommender(movies)
 USING_TMDB = CATALOGUE_PATH.exists()
 RATING_NAME = "TMDB rating" if USING_TMDB else "IMDb"
 
@@ -113,14 +115,16 @@ tab_recommend, tab_top = st.tabs(["Recommendations", "Top Movies"])
 with tab_recommend:
     st.caption(f"{len(movies):,} movies in the catalogue. Type to search.")
     liked = st.multiselect("Select movies you liked/watched:", options=get_labels(movies))
+    diversity = st.slider("Variety", 0.0, 0.8, 0.3, 0.1,
+                          help="Higher values mean fewer sequels and near-duplicates.")
     if st.button("Get Recommendations", key="recommend_button"):
         if not liked:
             st.error("Please select at least one movie.")
         else:
-            results = recommend(movies, tfidf, quality, liked)
+            results = recommender.recommend(liked, top_n=10, diversity=diversity)
             st.write("🎬 **Movies you might like:**")
             for _, row in results.iterrows():
-                movie_card(row)
+                movie_card(row, row["Reason"])
 
 with tab_top:
     if "page" not in st.session_state:
