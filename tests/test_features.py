@@ -203,3 +203,18 @@ def test_search_language_on_tmdb_catalogue(tmdb):
     results, q = nl_search.search(rec, "korean drama", 5)
     assert q.filters.languages == ["ko"]
     assert set(results["Language"]) <= {"ko"}
+
+
+def test_in_memory_profile_reports_every_change(legacy):
+    movies, _ = legacy
+    saved = []
+    p = Profile(path=None, on_save=saved.append)
+    row = movies[movies["Title"] == "Up"].iloc[0]
+    p.rate(row, 4)
+    p.toggle_watchlist(row)
+    p.set_setting("region", "PL")
+    assert len(saved) == 3
+    q = Profile(path=None, text=saved[-1], on_save=lambda _: None)
+    assert q.rating(row) == 4 and q.in_watchlist(row) and q.settings["region"] == "PL"
+    for bad in ("", "not json", "[1, 2]", None):
+        assert Profile(path=None, text=bad, on_save=lambda _: None).ratings == {}

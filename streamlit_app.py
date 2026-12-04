@@ -9,7 +9,8 @@ import features
 import nl_search
 from data_sync import MAX_AGE, sync_all
 from engine import CF_PATH, HybridRecommender
-from features import Filters, Profile, movie_key
+from features import Filters, movie_key
+from profile_store import get_profile, where_saved
 from recommender import (
     CATALOGUE_PATH,
     TMDB_IMAGE_BASE_URL,
@@ -75,11 +76,6 @@ def get_title_index(_movies, version):
 def get_labels(movies):
     # Most-voted first, so the well-known match shows at the top of the search.
     return movies.sort_values("Votes", ascending=False)["Label"].tolist()
-
-
-@st.cache_resource
-def get_profile():
-    return Profile()
 
 
 @st.cache_resource
@@ -277,16 +273,19 @@ with st.sidebar:
         regions = watch.regions() or [(DEFAULT_REGION, DEFAULT_REGION)]
         codes = [c for c, _ in regions]
         names = dict(regions)
+        # Changes are saved from callbacks, before the next run hands the profile to storage.
+        # The keys change once a browser profile has loaded, so the widgets pick up its values.
+        gen = int(bool(st.session_state.get("browser_profile_loaded")))
         region = profile.settings.get("region", DEFAULT_REGION)
-        region = st.selectbox("Country", codes, index=codes.index(region) if region in codes else 0,
-                              format_func=lambda c: names.get(c, c))
-        if region != profile.settings.get("region"):
-            profile.set_setting("region", region)
+        st.selectbox("Country", codes, index=codes.index(region) if region in codes else 0,
+                     format_func=lambda c: names.get(c, c), key=f"sb_region_{gen}",
+                     on_change=lambda: profile.set_setting("region", st.session_state[f"sb_region_{gen}"]))
+        region = st.session_state[f"sb_region_{gen}"]
         options = watch.services(region)
         saved = [s for s in profile.settings.get("services") or [] if s in options]
-        services = st.multiselect("Your streaming services", options, default=saved)
-        if services != (profile.settings.get("services") or []):
-            profile.set_setting("services", services)
+        st.multiselect("Your streaming services", options, default=saved, key=f"sb_services_{gen}",
+                       on_change=lambda: profile.set_setting("services",
+                                                             st.session_state[f"sb_services_{gen}"]))
         st.caption("Streaming data from JustWatch via TMDB. Used by the "
                    "\"Only what I can stream\" filter.")
     elif not TMDB_API_KEY:
@@ -398,7 +397,7 @@ with tab_mine:
                       on_click=profile.remove_rating, args=(movie_key(row),))
 
     with st.expander("Back up or move your profile"):
-        st.caption(f"Saved on this computer in `{profile.path}`.")
+        st.caption(where_saved(profile))
         st.download_button("Download profile (JSON)", profile.to_json(), "movie_profile.json",
                            mime="application/json")
         upload = st.file_uploader("Import a profile", type="json")
