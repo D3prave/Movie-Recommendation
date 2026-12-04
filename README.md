@@ -34,12 +34,26 @@ Run the Application: Launch the Streamlit app with:
 
 ## **🗂️ Data Files**
 
-imdb_top_1000.csv: The movie catalogue (IMDb top 1000).  
+data/movies.parquet: The full catalogue, built from TMDB (about 24k movies at 100+ votes). Git-ignored: build it locally. Used when present.  
+imdb_top_1000.csv: The original IMDb top 1000. Used as a fallback when data/movies.parquet hasn't been built.  
+
+## **📦 Building the big catalogue**
+
+The catalogue is built from the TMDB API with your own key (the same one used for posters):  
+- python scripts/build_catalogue.py  
+  (every movie with at least 100 TMDB votes, about 24k films; took about 19 minutes on a MacBook)
+- python scripts/build_catalogue.py --min-votes 500 for a smaller, better-known set
+- python scripts/build_catalogue.py --max-movies 2000 for a quick test build
+
+The build is resumable: raw responses are cached in data/cache/ (git-ignored), so rerunning after an interruption continues where it stopped. Delete data/cache/ to refresh ratings and new releases.  
+With the TMDB catalogue, posters come straight from the data, so the app makes no API calls while running and needs no key.
+
+TMDB data is free for non-commercial use with attribution, which the app shows in its footer. This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ## **🧠 How recommendations work**
 
-recommender.py builds TF-IDF features from each movie's genres, overview, director and top four stars when the app starts.  
-For the movies you pick, it averages their content similarity to every other movie and lifts the score by up to 15% for higher IMDb ratings.  
+recommender.py builds TF-IDF features from each movie's genres, keywords (TMDB catalogue only), overview, director and top four stars when the app starts.  
+For the movies you pick, it averages their content similarity to every other movie and lifts the score by up to 15% for higher ratings. Ratings are weighted by vote count (IMDb's Bayesian formula), so a 9.5 from 120 votes doesn't beat an 8.6 from two million.  
 Similarity is computed only for your picks, so no precomputed matrix is stored.  
 
 ## **🧪 Tests**

@@ -6,12 +6,12 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from recommender import all_genres, build_model, filter_and_sort, load_movies, recommend  # noqa: E402
+from recommender import LEGACY_PATH, all_genres, build_model, filter_and_sort, load_movies, recommend  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def data():
-    movies = load_movies()
+    movies = load_movies(LEGACY_PATH)
     tfidf, quality = build_model(movies)
     return movies, tfidf, quality
 
@@ -48,9 +48,9 @@ def test_unknown_selection_returns_empty(data):
 
 def test_paging_clamps_and_filters(data):
     movies, _, _ = data
-    page, total, current = filter_and_sort(movies, "Western", "IMDB_Rating", 10, 99)
+    page, total, current = filter_and_sort(movies, "Western", "Weighted_Rating", 10, 99)
     assert current == total
     assert all("Western" in g for g in page["Genre"])
-    _, total, current = filter_and_sort(movies.iloc[0:0], "All", "IMDB_Rating", 10, 1)
+    _, total, current = filter_and_sort(movies.iloc[0:0], "All", "Weighted_Rating", 10, 1)
     assert (total, current) == (1, 1)
     assert "Drama" in all_genres(movies)
