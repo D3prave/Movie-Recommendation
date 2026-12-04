@@ -5,7 +5,7 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
-from engine import HybridRecommender
+from engine import CF_PATH, HybridRecommender
 from recommender import (
     CATALOGUE_PATH,
     TMDB_IMAGE_BASE_URL,
@@ -28,9 +28,13 @@ def get_movies():
 
 
 @st.cache_resource
-def get_recommender(movies):
-    # Uses data/embeddings.npz and data/cf.npz when they have been built (see README).
+def get_recommender(movies, cf_version):
+    # cf_version (the file's mtime) is only a cache key: a fresh data/cf.npz rebuilds the model.
     return HybridRecommender.load(movies)
+
+
+def cf_version():
+    return CF_PATH.stat().st_mtime if CF_PATH.exists() else None
 
 
 @st.cache_data
@@ -102,7 +106,7 @@ def reset_page():
 
 
 movies = get_movies()
-recommender = get_recommender(movies)
+recommender = get_recommender(movies, cf_version())
 USING_TMDB = CATALOGUE_PATH.exists()
 RATING_NAME = "TMDB rating" if USING_TMDB else "IMDb"
 
