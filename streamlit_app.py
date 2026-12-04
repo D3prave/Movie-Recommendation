@@ -1,4 +1,5 @@
 import os
+import time
 
 import pandas as pd
 import requests
@@ -7,7 +8,7 @@ from dotenv import load_dotenv
 
 import features
 import nl_search
-from data_sync import MAX_AGE, sync_all
+from data_sync import sync_all
 from engine import CF_PATH, HybridRecommender
 from features import Filters, movie_key
 from profile_store import get_profile, where_saved
@@ -21,6 +22,23 @@ from recommender import (
 from watch_providers import DEFAULT_REGION, WatchProviders, streaming_check
 
 load_dotenv()
+
+
+def _copy_secrets_to_env(*names):
+    """Streamlit Cloud keeps keys in st.secrets. Copy them into the environment,
+    where data_sync and the rest of the app look for them."""
+    for name in names:
+        if os.getenv(name):
+            continue
+        try:
+            value = st.secrets.get(name)
+        except Exception:  # no secrets file (a local run): nothing to copy
+            return
+        if value:
+            os.environ[name] = str(value)
+
+
+_copy_secrets_to_env("TMDB_API_KEY", "DATA_KEY", "TMDB_REGION")
 
 TMDB_API_KEY = (os.getenv("TMDB_API_KEY") or "").strip().strip("'\"") or None
 if TMDB_API_KEY == "Your_API_Key":
@@ -40,13 +58,31 @@ st.set_page_config(page_title="Movie Recommendation System", page_icon="🎥", l
 # --------------------------------------------------------------------------- #
 # Cached resources
 # --------------------------------------------------------------------------- #
-@st.cache_data(ttl=MAX_AGE, max_entries=1, show_spinner="Loading the movie catalogue…")
-def get_movies():
-    # Pull the latest published catalogue first (only when DATA_KEY is set, e.g. on
-    # Streamlit Cloud). The ttl re-runs this every few hours, so the deployed app
-    # picks up the daily refresh without a restart.
+@st.cache_resource
+def _sync_state():
+    return {"last_try": 0.0}
+
+
+def sync_data():
+    """Pull the latest published data (only when DATA_KEY is set, e.g. on Streamlit
+    Cloud). Cheap when the local copy is recent; otherwise tried at most every 5
+    minutes, so a missing or failed download is retried soon but not on every click."""
+    state = _sync_state()
+    if time.time() - state["last_try"] < 300:
+        return
+    state["last_try"] = time.time()
     for name, status in sync_all().items():
         print(f"data sync: {name}: {status}")  # shows in the Streamlit Cloud logs
+
+
+def catalogue_mtime():
+    return CATALOGUE_PATH.stat().st_mtime if CATALOGUE_PATH.exists() else None
+
+
+@st.cache_data(max_entries=1, show_spinner="Loading the movie catalogue…")
+def get_movies(version):
+    # version (the catalogue file's time) is only a cache key: when sync_data
+    # downloads a newer catalogue, the next run loads it without a restart.
     return load_movies()
 
 
@@ -103,7 +139,8 @@ def fetch_tmdb_poster(title, year):
     return None
 
 
-movies = get_movies()
+sync_data()
+movies = get_movies(catalogue_mtime())
 recommender = get_recommender(movies, cf_version())
 profile = get_profile()
 watch = get_watch_client()
