@@ -1,160 +1,132 @@
-import streamlit as st
 import os
-from dotenv import load_dotenv
+
 import pandas as pd
-import pickle
 import requests
+import streamlit as st
+from dotenv import load_dotenv
+
+from recommender import all_genres, build_model, filter_and_sort, load_movies, recommend
 
 load_dotenv()
 
 TMDB_API_KEY = os.getenv("TMDB_API_KEY")
-TMDB_IMAGE_BASE_URL = "https://image.tmdb.org/t/p/w500"
+TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
+TMDB_IMAGE_BASE_URL = "https://image.tmdb.org/t/p/w342"
 
-def fetch_poster_from_tmdb(title):
-    url = f"https://api.themoviedb.org/3/search/movie"
-    params = {'api_key': TMDB_API_KEY, 'query': title}
-    response = requests.get(url, params=params)
-    if response.status_code == 200:
-        data = response.json()
-        if data['results']:
-            poster_path = data['results'][0].get('poster_path')
-            if poster_path:
-                return f"{TMDB_IMAGE_BASE_URL}{poster_path}"
+st.set_page_config(page_title="Movie Recommendation System", page_icon="🎥", layout="wide")
+
+
+@st.cache_data
+def get_movies():
+    return load_movies()
+
+
+@st.cache_resource
+def get_model(movies):
+    return build_model(movies)
+
+
+@st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
+def fetch_tmdb_poster(title, year):
+    """Look a poster up on TMDB by title and year. Returns None on any failure."""
+    if not TMDB_API_KEY:
+        return None
+    params = {"api_key": TMDB_API_KEY, "query": title}
+    if year is not None:
+        params["primary_release_year"] = int(year)
+    try:
+        response = requests.get(TMDB_SEARCH_URL, params=params, timeout=5)
+        response.raise_for_status()
+        results = response.json().get("results") or []
+    except (requests.RequestException, ValueError):
+        return None
+    for result in results:
+        if result.get("poster_path"):
+            return f"{TMDB_IMAGE_BASE_URL}{result['poster_path']}"
     return None
 
-movies = pd.read_csv('movies.csv')
-imdb_data = pd.read_csv('imdb_top_1000.csv')
 
-with open('combined_similarity.pkl', 'rb') as f:
-    combined_similarity = pickle.load(f)
+def poster_url(row):
+    year = None if pd.isna(row["Year"]) else int(row["Year"])
+    url = fetch_tmdb_poster(row["Title"], year)
+    if url:
+        return url
+    # The dataset's own (small) IMDb poster is the fallback.
+    link = row.get("Poster_Link")
+    return link if isinstance(link, str) and link else None
 
-imdb_data = imdb_data.rename(columns={
-    'Series_Title': 'Title',
-    'IMDB_Rating': 'IMDB_Rating',
-    'Meta_score': 'Meta_score',
-    'Genre': 'Genre',
-    'Overview': 'Overview',
-    'Poster_Link': 'Poster_Link'
-})
 
-imdb_data = imdb_data[imdb_data['Title'].isin(movies['Title'])]
-movie_titles = movies['Title'].tolist()
+def fmt(value, digits=1):
+    return "–" if pd.isna(value) else f"{value:.{digits}f}"
 
-def recommend_movies_with_preferences(user_preferences, combined_similarity, top_n=10):
-    user_indices = [
-        movies[movies['Title'] == title].index[0]
-        for title in user_preferences
-        if title in movies['Title'].tolist()
-    ]
-    if not user_indices:
-        st.error("No valid movie preferences found. Please select valid movies.")
-        return pd.DataFrame(columns=['Title'])
-    avg_sim_scores = combined_similarity[user_indices].mean(axis=0)
-    sim_scores = list(enumerate(avg_sim_scores))
-    sim_scores = sorted(sim_scores, key=lambda x: x[1], reverse=True)
-    user_indices_set = set(user_indices)
-    top_indices = [i[0] for i in sim_scores if i[0] not in user_indices_set][:top_n]
-    recommendations = movies.iloc[top_indices][['Title']]
-    return recommendations
 
-def enrich_recommendations(recommendations):
-    enriched_data = recommendations.merge(
-        imdb_data[['Title', 'IMDB_Rating', 'Meta_score', 'Genre', 'Overview']],
-        on='Title',
-        how='left'
-    )
-    enriched_data['Poster_Link'] = enriched_data['Title'].apply(fetch_poster_from_tmdb)
-    return enriched_data
+def movie_card(row):
+    left, right = st.columns([1, 4])
+    with left:
+        url = poster_url(row)
+        if url:
+            st.image(url, width=150)
+        else:
+            st.markdown("🎞️ *No poster*")
+    with right:
+        st.markdown(f"### {row['Title']} ({row['Year'] if not pd.isna(row['Year']) else '?'})")
+        st.write(
+            f"**IMDb:** {fmt(row['IMDB_Rating'])} · **Metascore:** {fmt(row['Meta_score'], 0)} · "
+            f"**Genre:** {row['Genre']} · **Director:** {row['Director']}"
+        )
+        st.write(row["Overview"])
+    st.divider()
 
-def filter_and_sort_movies(imdb_data, genre, sort_by, top_n=50, page=1):
-    if genre != "All":
-        imdb_data = imdb_data[imdb_data['Genre'].str.contains(genre, case=False, na=False)]
-    imdb_data = imdb_data.sort_values(by=sort_by, ascending=False)
-    start_index = (page - 1) * top_n
-    end_index = start_index + top_n
-    total_pages = len(imdb_data) // top_n + (1 if len(imdb_data) % top_n > 0 else 0)
-    return imdb_data.iloc[start_index:end_index], total_pages
 
-if "active_tab" not in st.session_state:
-    st.session_state.active_tab = "Recommendations"
+def reset_page():
+    st.session_state.page = 1
 
-def set_active_tab(tab_name):
-    st.session_state.active_tab = tab_name
+
+movies = get_movies()
+tfidf, quality = get_model(movies)
+
+if not TMDB_API_KEY:
+    st.info("No TMDB_API_KEY set, so small IMDb posters are shown instead. See .env.example.")
 
 st.title("🎥 Movie Recommendation System")
+tab_recommend, tab_top = st.tabs(["Recommendations", "Top Movies"])
 
-tab1, tab2 = st.tabs(["Recommendations", "Top Movies"])
-
-with tab1:
-    set_active_tab("Recommendations")
-    user_preferences = st.multiselect(
-        "Select movies you liked/watched:",
-        options=movie_titles,
-        default=[],
-    )
-
+with tab_recommend:
+    liked = st.multiselect("Select movies you liked/watched:", options=movies["Label"].tolist())
     if st.button("Get Recommendations", key="recommend_button"):
-        if not user_preferences:
+        if not liked:
             st.error("Please select at least one movie.")
         else:
-            recommendations = recommend_movies_with_preferences(user_preferences, combined_similarity)
-            if recommendations.empty:
-                st.error("No recommendations found. Try selecting different movies.")
-            else:
-                enriched_recommendations = enrich_recommendations(recommendations)
-                st.write("🎬 **Movies you might like:**")
-                for _, row in enriched_recommendations.iterrows():
-                    poster_url = row['Poster_Link'] or "https://via.placeholder.com/150"
-                    st.image(poster_url, width=150, caption=row['Title'])
-                    st.markdown(f"### {row['Title']}")
-                    st.write(f"**IMDb Rating:** {row['IMDB_Rating']}")
-                    st.write(f"**Meta Score:** {row['Meta_score']}")
-                    st.write(f"**Genre:** {row['Genre']}")
-                    st.write(f"**Overview:** {row['Overview']}")
-                    st.write("---")
+            results = recommend(movies, tfidf, quality, liked)
+            st.write("🎬 **Movies you might like:**")
+            for _, row in results.iterrows():
+                movie_card(row)
 
-with tab2:
-    set_active_tab("Top Movies")
-    st.write("🎥 **Top Movies**")
-    genre = st.selectbox("Filter by genre:", ["All"] + sorted(imdb_data['Genre'].str.split(", ").explode().unique()))
-    sort_by_label = st.radio("Sort by:", ["IMDb Rating", "Meta Score"], horizontal=True)
-    sort_by = "IMDB_Rating" if sort_by_label == "IMDb Rating" else "Meta_score"
-    top_n = st.radio("Number of movies to display:", [10, 50, 100], horizontal=True)
-
+with tab_top:
     if "page" not in st.session_state:
         st.session_state.page = 1
 
-    filtered_movies, total_pages = filter_and_sort_movies(imdb_data, genre, sort_by, top_n, st.session_state.page)
+    genre = st.selectbox("Filter by genre:", ["All"] + all_genres(movies), on_change=reset_page)
+    sort_label = st.radio("Sort by:", ["IMDb Rating", "Meta Score"], horizontal=True, on_change=reset_page)
+    sort_by = "IMDB_Rating" if sort_label == "IMDb Rating" else "Meta_score"
+    page_size = st.radio("Number of movies to display:", [10, 50, 100], horizontal=True, on_change=reset_page)
 
-    if filtered_movies.empty:
-        st.write("No more results to show.")
-    else:
-        for _, row in filtered_movies.iterrows():
-            poster_url = fetch_poster_from_tmdb(row['Title']) or "https://via.placeholder.com/150"
-            st.image(poster_url, width=150, caption=row['Title'])
-            st.markdown(f"### {row['Title']}")
-            st.write(f"**IMDb Rating:** {row['IMDB_Rating']}")
-            st.write(f"**Meta Score:** {row['Meta_score']}")
-            st.write(f"**Genre:** {row['Genre']}")
-            st.write(f"**Overview:** {row['Overview']}")
-            st.write("---")
+    page_movies, total_pages, page = filter_and_sort(movies, genre, sort_by, page_size, st.session_state.page)
+    st.session_state.page = page
 
-    def update_page(delta):
-        st.session_state.page += delta
+    for _, row in page_movies.iterrows():
+        movie_card(row)
 
-    if st.session_state.active_tab == "Top Movies":
-        col1, col2, col3 = st.columns([1, 13, 1])
-        with col1:
-            prev_clicked = st.button("<-", on_click=update_page, args=(-1,))
-        with col2:
-            st.markdown(
-                f"<div style='text-align: center;'><strong>Page {st.session_state.page} of {total_pages}</strong></div>",
-                unsafe_allow_html=True
-            )
-        with col3:
-            next_clicked = st.button("->", on_click=update_page, args=(1,))
+    def change_page(delta):
+        st.session_state.page = min(max(st.session_state.page + delta, 1), total_pages)
 
-    if st.session_state.page < 1:
-        st.session_state.page = 1
-    elif st.session_state.page > total_pages:
-        st.session_state.page = total_pages
+    col_prev, col_label, col_next = st.columns([1, 13, 1])
+    with col_prev:
+        st.button("←", on_click=change_page, args=(-1,), disabled=page <= 1)
+    with col_label:
+        st.markdown(
+            f"<div style='text-align: center;'><strong>Page {page} of {total_pages}</strong></div>",
+            unsafe_allow_html=True,
+        )
+    with col_next:
+        st.button("→", on_click=change_page, args=(1,), disabled=page >= total_pages)
