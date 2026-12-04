@@ -5,9 +5,8 @@ Action (.github/workflows/refresh-data.yml). The Action encrypts each file
 and uploads it to the repo's "data" release; the app downloads and decrypts
 it at startup and again every few hours.
 
-The files are encrypted because the repo is public and the data is TMDB's
-, which we may use but shouldn't hand out as a
-dataset. Encryption is keyed by one passphrase, DATA_KEY, kept as a GitHub
+The files are encrypted because the repo is public and the data is TMDB's,
+which we may use but shouldn't hand out as a dataset. Encryption is keyed by one passphrase, DATA_KEY, kept as a GitHub
 Actions secret and as a Streamlit secret. Without DATA_KEY nothing is
 downloaded and the app uses whatever data it has locally.
 
