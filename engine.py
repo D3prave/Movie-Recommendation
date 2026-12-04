@@ -41,6 +41,15 @@ DATA_DIR = ROOT / "data"
 EMBEDDINGS_PATH = DATA_DIR / "embeddings.npz"
 CF_PATH = DATA_DIR / "cf.npz"
 DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+# Some retrieval models expect an instruction in front of search queries (not documents).
+QUERY_PREFIXES = {
+    "BAAI/bge-small-en-v1.5": "Represent this sentence for searching relevant passages: ",
+    "BAAI/bge-base-en-v1.5": "Represent this sentence for searching relevant passages: ",
+    "BAAI/bge-large-en-v1.5": "Represent this sentence for searching relevant passages: ",
+    "intfloat/e5-base-v2": "query: ",
+    "intfloat/e5-large-v2": "query: ",
+}
+DOC_PREFIXES = {"intfloat/e5-base-v2": "passage: ", "intfloat/e5-large-v2": "passage: "}
 
 # Relative weight of each signal in the final score (signals are z-scored first).
 DEFAULT_WEIGHTS = {"emb": 0.45, "text": 0.30, "cf": 0.25}
@@ -549,7 +558,8 @@ class HybridRecommender:
         """Embed free text. Returns ("emb", dense unit vector) when the sentence model is
         available, else ("text", sparse TF-IDF row)."""
         if self.encoder is not None:
-            vec = self.encoder.encode([text], normalize_embeddings=True)
+            prefix = QUERY_PREFIXES.get(self.model_name, "")
+            vec = self.encoder.encode([prefix + text], normalize_embeddings=True)
             return "emb", _normalise(np.asarray(vec))[0]
         if self.vectorizer is None:
             raise RuntimeError("no vectorizer: build with HybridRecommender.load()")
