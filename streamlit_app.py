@@ -5,6 +5,7 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
+from data_sync import MAX_AGE, sync_all
 from recommender import (
     CATALOGUE_PATH,
     TMDB_IMAGE_BASE_URL,
@@ -23,12 +24,17 @@ TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
 st.set_page_config(page_title="Movie Recommendation System", page_icon="🎥", layout="wide")
 
 
-@st.cache_data
+@st.cache_data(ttl=MAX_AGE, max_entries=1, show_spinner="Loading the movie catalogue…")
 def get_movies():
+    # Pull the latest published catalogue first (only when DATA_KEY is set, e.g. on
+    # Streamlit Cloud). The ttl re-runs this every few hours, so the deployed app
+    # picks up the daily refresh without a restart.
+    for name, status in sync_all().items():
+        print(f"data sync: {name}: {status}")  # shows in the Streamlit Cloud logs
     return load_movies()
 
 
-@st.cache_resource
+@st.cache_resource(max_entries=1)
 def get_model(movies):
     return build_model(movies)
 
