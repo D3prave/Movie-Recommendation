@@ -1,16 +1,16 @@
-"""Hybrid recommender: sentence embeddings + TF-IDF + collaborative filtering.
+"""Hybrid recommender: content features + collaborative filtering, no ML model needed.
 
 Three signals score each candidate against the movies the user liked:
 
-* ``emb``  meaning of the plot, genres, cast and director, from a sentence
-  embedding model (precomputed by scripts/build_embeddings.py).
-* ``text`` exact overlaps (same director, same actors, shared keywords),
-  from the TF-IDF model in recommender.py. Always available.
-* ``cf``   "people who liked X also liked Y", from item factors learned on
-  MovieLens ratings (precomputed by scripts/build_cf.py).
+* ``text``  exact overlaps (same director, same actors, shared keywords and
+  plot words), from the TF-IDF model in recommender.py.
+* ``topic`` broader themes: the TF-IDF matrix compressed to a few hundred latent
+  topics (LSA), so films about the same things match without sharing exact words.
+  Computed in a few seconds when the app starts; no files or downloads.
+* ``cf``    "people who liked X also liked Y", from item factors learned on
+  MovieLens ratings (precomputed by scripts/build_cf.py into data/cf.npz).
 
-Missing files are fine: the recommender uses whatever signals exist, and with
-none of the optional files it is a TF-IDF recommender like before.
+If data/cf.npz is missing, the other two signals carry the score.
 
 Candidates come from a vector index (FAISS when installed, NumPy otherwise),
 are scored exactly, then reranked for diversity (maximal marginal relevance)
@@ -26,7 +26,6 @@ Typical use::
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -35,31 +34,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from sklearn.decomposition import TruncatedSVD
+
 from recommender import ROOT, fit_tfidf, quality_scores
 
 DATA_DIR = ROOT / "data"
-EMBEDDINGS_PATH = DATA_DIR / "embeddings.npz"
 CF_PATH = DATA_DIR / "cf.npz"
-DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-# Some retrieval models expect an instruction in front of search queries (not documents).
-QUERY_PREFIXES = {
-    "BAAI/bge-small-en-v1.5": "Represent this sentence for searching relevant passages: ",
-    "BAAI/bge-base-en-v1.5": "Represent this sentence for searching relevant passages: ",
-    "BAAI/bge-large-en-v1.5": "Represent this sentence for searching relevant passages: ",
-    "intfloat/e5-base-v2": "query: ",
-    "intfloat/e5-large-v2": "query: ",
-}
-DOC_PREFIXES = {"intfloat/e5-base-v2": "passage: ", "intfloat/e5-large-v2": "passage: "}
-
 # Relative weight of each signal in the final score (signals are z-scored first).
-DEFAULT_WEIGHTS = {"emb": 0.45, "text": 0.30, "cf": 0.25}
+DEFAULT_WEIGHTS = {"text": 0.45, "topic": 0.25, "cf": 0.30}
+TOPIC_DIMS = 150         # latent topics for the LSA signal
 # Signals are scaled so a seed's median candidate scores 0 and its best match 1.
 QUALITY_BOOST = 0.08      # the best-rated film gets +0.08
 POPULARITY_BOOST = 0.12   # the most-voted film gets +0.12 (log scale), so obscure
                           # near-duplicates don't crowd out the films people know
 SHORT_FILM_MINUTES = 40   # with a Runtime column, shorts only appear for short seeds
 DISLIKE_PENALTY = 0.6     # how strongly similarity to a disliked film counts against
-SEARCH_TEXT_WEIGHT = 0.15  # keyword share of free-text search when embeddings exist
 # TMDB tags tone with keywords like "bold" or "complex"; they read oddly as "themes".
 TONE_KEYWORDS = frozenset("""
 admiring adoring amused angry anxious appreciative approving audacious awestruck bold
@@ -88,29 +77,6 @@ def _split(value) -> list[str]:
     if not isinstance(value, str) or not value:
         return []
     return [part.strip() for part in value.split(",") if part.strip()]
-
-
-def embedding_text(row) -> str:
-    """The document the sentence model embeds for one movie."""
-    parts = [str(row["Title"]) + "."]
-    if _split(row["Genre"]):
-        parts.append("Genres: " + ", ".join(_split(row["Genre"])) + ".")
-    if _split(row["Director"]):
-        parts.append("Directed by " + ", ".join(_split(row["Director"])[:2]) + ".")
-    if _split(row["Stars"]):
-        parts.append("Starring " + ", ".join(_split(row["Stars"])[:4]) + ".")
-    if _split(row.get("Keywords", "")):
-        parts.append("Themes: " + ", ".join(_split(row["Keywords"])[:12]) + ".")
-    parts.append(str(row["Overview"]))
-    return " ".join(parts)
-
-
-def embedding_texts(movies: pd.DataFrame) -> list[str]:
-    return [embedding_text(row) for _, row in movies.iterrows()]
-
-
-def text_hash(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _normalise(vectors: np.ndarray) -> np.ndarray:
@@ -212,18 +178,6 @@ def align(keys: np.ndarray, source_keys, source_vectors) -> tuple[np.ndarray, np
     return out, present
 
 
-def load_embeddings(movies, path=EMBEDDINGS_PATH):
-    """Returns (vectors, present, model_name), or None if not built."""
-    path = Path(path)
-    if not path.exists():
-        return None
-    with np.load(path, allow_pickle=False) as data:
-        keys, vectors = data["keys"], data["vectors"].astype(np.float32)
-        model = str(data["model"]) if "model" in data else DEFAULT_MODEL
-    vectors, present = align(movie_keys(movies), keys, vectors)
-    return vectors, present, model
-
-
 def load_cf(movies, path=CF_PATH):
     """Returns (vectors, present), or None if not built. Keyed by TMDB id."""
     path = Path(path)
@@ -323,19 +277,18 @@ def mmr(relevance: np.ndarray, similarity: np.ndarray, k: int, diversity: float,
 # --------------------------------------------------------------------------- #
 class HybridRecommender:
     def __init__(self, movies: pd.DataFrame, tfidf, quality: np.ndarray, vectorizer=None,
-                 embeddings: DenseSignal | None = None, cf: DenseSignal | None = None,
-                 model_name: str | None = None, encoder=None, weights: dict | None = None):
+                 topics: DenseSignal | None = None, topic_model=None,
+                 cf: DenseSignal | None = None, weights: dict | None = None):
         self.movies = movies.reset_index(drop=True)
         self.tfidf = tfidf.tocsr()
         self.quality = np.asarray(quality, dtype=float)
         self.vectorizer = vectorizer
         self.signals: dict[str, DenseSignal] = {}
-        if embeddings is not None:
-            self.signals["emb"] = embeddings
+        if topics is not None:
+            self.signals["topic"] = topics
         if cf is not None:
             self.signals["cf"] = cf
-        self.model_name = model_name
-        self._encoder = encoder
+        self.topic_model = topic_model
         self.weights = {**DEFAULT_WEIGHTS, **(weights or {})}
         self._label_index = pd.Series(np.arange(len(self.movies)), index=self.movies["Label"])
         self._label_index = self._label_index[~self._label_index.index.duplicated()]
@@ -361,18 +314,18 @@ class HybridRecommender:
         movies = movies.reset_index(drop=True)
         data_dir = Path(data_dir)
         vectorizer, tfidf = fit_tfidf(movies)
-        emb = cf = None
-        model_name = None
-        loaded = load_embeddings(movies, data_dir / EMBEDDINGS_PATH.name)
-        if loaded is not None:
-            vectors, present, model_name = loaded
-            if present.any():
-                emb = DenseSignal(vectors, present, use_faiss=use_faiss)
+        topics = topic_model = None
+        dims = min(TOPIC_DIMS, tfidf.shape[1] - 1, len(movies) - 1)
+        if dims >= 2:
+            topic_model = TruncatedSVD(n_components=dims, random_state=0, algorithm="randomized")
+            vectors = topic_model.fit_transform(tfidf)
+            topics = DenseSignal(vectors, np.ones(len(movies), bool), use_faiss=use_faiss)
+        cf = None
         loaded = load_cf(movies, data_dir / CF_PATH.name)
         if loaded is not None and loaded[1].any():
             cf = DenseSignal(*loaded, use_faiss=use_faiss)
         return cls(movies, tfidf, quality_scores(movies), vectorizer=vectorizer,
-                   embeddings=emb, cf=cf, model_name=model_name, **kwargs)
+                   topics=topics, topic_model=topic_model, cf=cf, **kwargs)
 
     def describe(self) -> dict:
         """Which signals are active and how much of the catalogue they cover."""
@@ -380,8 +333,6 @@ class HybridRecommender:
         for name, sig in self.signals.items():
             info[name] = round(sig.coverage, 3)
             info[name + "_index"] = sig.index.backend
-        if self.model_name:
-            info["model"] = self.model_name
         return info
 
     def indices(self, labels) -> list[int]:
@@ -501,16 +452,9 @@ class HybridRecommender:
         return score, parts
 
     def _pairwise(self, rows) -> np.ndarray:
-        if "emb" in self.signals:
-            v = self.signals["emb"].vectors[rows]
-            sim = v @ v.T
-            # Rows without an embedding fall back to TF-IDF similarity.
-            missing = ~self.signals["emb"].present[rows]
-            if missing.any():
-                text = (self.tfidf[rows] @ self.tfidf[rows].T).toarray()
-                sim[missing, :] = text[missing, :]
-                sim[:, missing] = text[:, missing]
-            return sim
+        if "topic" in self.signals:
+            v = self.signals["topic"].vectors[rows]
+            return v @ v.T
         return (self.tfidf[rows] @ self.tfidf[rows].T).toarray()
 
     # ---- explanations ---------------------------------------------------- #
@@ -531,9 +475,9 @@ class HybridRecommender:
                     if k in set(self._keywords[seed]) and k.lower() not in TONE_KEYWORDS]
         if keywords:
             reasons.append("themes: " + ", ".join(keywords[:3]))
-        emb = parts.get("emb")
-        if not keywords and emb is not None and not np.isnan(emb) and emb > 0.6:
-            reasons.append("similar story and tone")
+        topic = parts.get("topic")
+        if not keywords and topic is not None and not np.isnan(topic) and topic > 0.85:
+            reasons.append("similar themes")
         genres = self._genres[row] & self._genres[seed]
         if genres and len(reasons) < 3:
             reasons.append("both " + "/".join(sorted(genres)[:3]))
@@ -542,53 +486,34 @@ class HybridRecommender:
         return self.movies.at[seed, "Label"], f"Like {seed_title}: " + "; ".join(reasons[:3])
 
     # ---- free-text search ------------------------------------------------ #
-    @property
-    def encoder(self):
-        """The sentence model, loaded on first use; None if not installed or no embeddings."""
-        if self._encoder is None and "emb" in self.signals and self.model_name:
-            try:
-                from sentence_transformers import SentenceTransformer
-            except ImportError:
-                self._encoder = False
-            else:
-                self._encoder = SentenceTransformer(self.model_name)
-        return self._encoder or None
-
     def encode_query(self, text: str):
-        """Embed free text. Returns ("emb", dense unit vector) when the sentence model is
-        available, else ("text", sparse TF-IDF row)."""
-        if self.encoder is not None:
-            prefix = QUERY_PREFIXES.get(self.model_name, "")
-            vec = self.encoder.encode([prefix + text], normalize_embeddings=True)
-            return "emb", _normalise(np.asarray(vec))[0]
+        """Map free text into the catalogue's spaces. Returns ("topic", dense unit vector)
+        when the topic model exists, else ("text", sparse TF-IDF row)."""
         if self.vectorizer is None:
             raise RuntimeError("no vectorizer: build with HybridRecommender.load()")
-        return "text", self.vectorizer.transform([text])
+        sparse_row = self.vectorizer.transform([text])
+        if self.topic_model is not None:
+            return "topic", _normalise(self.topic_model.transform(sparse_row))[0]
+        return "text", sparse_row
 
     def search(self, text: str, top_n: int = 10, mask=None) -> pd.DataFrame:
         """Movies matching a description like "slow-burn sci-fi like Arrival"."""
         n = len(self.movies)
         allowed = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, bool)
-        total = np.zeros(n)
-        weight = 0.0
-        if self.vectorizer is not None:
-            text_sim = np.asarray((self.vectorizer.transform([text]) @ self.tfidf.T).todense()).ravel()
-            w = SEARCH_TEXT_WEIGHT if self.encoder is not None else 1.0
-            total += w * _scale(text_sim, allowed)[0]
-            weight += w
-        if self.encoder is not None:
-            _, vec = self.encode_query(text)
-            sig = self.signals["emb"]
-            emb_sim = sig.index.similarity(vec)[0]
-            total += (1 - SEARCH_TEXT_WEIGHT) * _scale(emb_sim, allowed & sig.present)[0]
-            weight += 1 - SEARCH_TEXT_WEIGHT
-        if weight == 0:
+        if self.vectorizer is None or top_n <= 0 or not allowed.any():
             return self._empty().drop(columns=["Because_Of", "Reason"])
-        score = total / weight + self.prior
+        sparse_row = self.vectorizer.transform([text])
+        if sparse_row.nnz == 0:  # no known words at all
+            return self._empty().drop(columns=["Because_Of", "Reason"])
+        text_sim = np.asarray((sparse_row @ self.tfidf.T).todense()).ravel()
+        score = _scale(text_sim, allowed)[0]
+        if "topic" in self.signals:
+            _, vec = self.encode_query(text)
+            topic_sim = self.signals["topic"].index.similarity(vec)[0]
+            score = 0.5 * score + 0.5 * _scale(topic_sim, allowed)[0]
+        score = score + self.prior
         score[~allowed] = -np.inf
         top_n = min(top_n, int(allowed.sum()))
-        if top_n <= 0:
-            return self._empty().drop(columns=["Because_Of", "Reason"])
         top = np.argpartition(-score, top_n - 1)[:top_n]
         top = top[np.argsort(-score[top], kind="stable")]
         return self.movies.iloc[top].assign(Score=score[top])
