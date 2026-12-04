@@ -150,7 +150,7 @@ def build_title_index(movies):
     """Lower-case title -> label of its most-voted movie."""
     ordered = movies.sort_values("Votes", ascending=False, na_position="last")
     index = {}
-    for title, label in zip(ordered["Title"].str.lower(), ordered["Label"]):
+    for title, label in zip(ordered["Title"].str.lower(), ordered["Label"], strict=True):
         index.setdefault(title, label)
     return index
 
@@ -303,7 +303,7 @@ def search(movies, model, text_index, query, top_n=10, streaming_check=None, ext
 
     quality = features.quality_scores(movies)
     if parts:
-        score = sum(w * p for w, p in zip(weights, parts)) / sum(weights)
+        score = sum(w * p for w, p in zip(weights, parts, strict=True)) / sum(weights)
         # A rating lift, and a small push towards films people have heard of,
         # so a text match doesn't surface a 100-vote obscurity first.
         votes = np.log1p(movies["Votes"].astype(float).fillna(0).to_numpy())
