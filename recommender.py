@@ -28,6 +28,7 @@ QUALITY_WEIGHT = 0.15
 COLUMNS = [
     "Title", "Year", "Label", "Genre", "Overview", "Director", "Stars", "Keywords",
     "Rating", "Votes", "Meta_score", "Popularity", "Poster_URL",
+    "TMDB_ID", "Runtime", "Language",
 ]
 
 
@@ -64,6 +65,10 @@ def load_legacy(path=LEGACY_PATH):
         "Meta_score": raw["Meta_score"].astype(float),
         "Popularity": raw["No_of_Votes"].astype(float),
         "Poster_URL": raw["Poster_Link"],
+        "TMDB_ID": pd.array([pd.NA] * len(raw), dtype="Int64"),
+        "Runtime": pd.to_numeric(raw["Runtime"].astype(str).str.extract(r"(\d+)")[0],
+                                 errors="coerce").astype("Int64"),
+        "Language": "",
     }).reset_index(drop=True)
     return _add_labels(df)[COLUMNS]
 
@@ -89,6 +94,9 @@ def load_catalogue(path=CATALOGUE_PATH):
         "Popularity": raw["popularity"].astype(float),
         "Poster_URL": np.where(raw["poster_path"] != "",
                                TMDB_IMAGE_BASE_URL + raw["poster_path"], None),
+        "TMDB_ID": raw["tmdb_id"].astype("Int64"),
+        "Runtime": raw["runtime"].astype("Int64"),
+        "Language": raw["original_language"].fillna(""),
     }).reset_index(drop=True)
     return _add_labels(df)[COLUMNS]
 
@@ -131,16 +139,25 @@ def build_features(movies):
             + people(movies["Director"], 2) + " " + people(movies["Stars"], 4))
 
 
-def build_model(movies):
+def fit_tfidf(movies):
+    """Fit the TF-IDF model. Returns (vectorizer, matrix); rows are L2-normalised."""
     # min_df=2 drops one-off tokens (typos, unique names): smaller matrix, same rankings.
     min_df = 2 if len(movies) > 5000 else 1
     vectorizer = TfidfVectorizer(stop_words="english", sublinear_tf=True, min_df=min_df,
                                  dtype=np.float32)
-    tfidf = vectorizer.fit_transform(build_features(movies))
+    return vectorizer, vectorizer.fit_transform(build_features(movies))
+
+
+def quality_scores(movies):
+    """Weighted rating rescaled to 0..1."""
     rating = movies["Weighted_Rating"].to_numpy(dtype=float)
     span = rating.max() - rating.min()
-    quality = (rating - rating.min()) / span if span else np.zeros_like(rating)
-    return tfidf, quality
+    return (rating - rating.min()) / span if span else np.zeros_like(rating)
+
+
+def build_model(movies):
+    _, tfidf = fit_tfidf(movies)
+    return tfidf, quality_scores(movies)
 
 
 def recommend(movies, tfidf, quality, liked_labels, top_n=10, quality_weight=QUALITY_WEIGHT):
