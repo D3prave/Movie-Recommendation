@@ -4,12 +4,21 @@ Usage:
     python scripts/build_catalogue.py                  # ~all movies with >= 100 votes
     python scripts/build_catalogue.py --min-votes 300  # smaller, better-known set
     python scripts/build_catalogue.py --max-movies 2000  # quick test build
+    python scripts/build_catalogue.py --refresh        # incremental update
 
 Reads TMDB_API_KEY from the environment or from a .env file (a v3 API key or
 a v4 read access token both work). Never commit the key.
 
 The run is resumable: raw API responses are cached under data/cache/, so an
-interrupted build picks up where it stopped. Delete that folder to refresh.
+interrupted build picks up where it stopped.
+
+--refresh updates an existing build in a few minutes instead of starting over:
+it re-runs discovery (so new releases and films that crossed the vote
+threshold join), re-fetches movies TMDB reports as edited since the last
+refresh, and re-fetches the --stale-batch movies whose cached details are
+oldest, so ratings and vote counts stay current. Run it daily and the whole
+catalogue cycles in under a month. scripts/refresh_catalogue.sh wraps it for
+launchd or cron; see the README.
 
 Output: data/movies.parquet, one row per movie, which streamlit_app.py loads.
 
@@ -35,6 +44,8 @@ import requests
 API_ROOT = "https://api.themoviedb.org/3"
 ROOT = Path(__file__).resolve().parent.parent
 DISCOVER_PAGE_CAP = 500  # TMDB never returns more than 500 pages per query
+CHANGES_MAX_DAYS = 14  # /movie/changes accepts at most a 14-day window
+STATE_FILE = "refresh_state.json"
 
 CATALOGUE_COLUMNS = [
     "tmdb_id", "imdb_id", "title", "year", "release_date", "genres",
@@ -155,13 +166,28 @@ def load_cache(path: Path) -> dict[int, dict]:
     return cache
 
 
-def fetch_details(client: TMDBClient, ids: list[int], cache_path: Path, workers: int) -> dict[int, dict]:
-    cache = load_cache(cache_path)
-    todo = [i for i in ids if i not in cache]
+def fetch_details(
+    client: TMDBClient,
+    ids: list[int],
+    cache_path: Path,
+    workers: int,
+    refetch: set[int] | None = None,
+    cache: dict[int, dict] | None = None,
+) -> dict[int, dict]:
+    """Fetch details for ids not yet cached, plus any in `refetch`.
+
+    New results are appended to the cache file; when an id appears twice the
+    later line wins, so a re-fetch simply supersedes the old entry.
+    """
+    if cache is None:
+        cache = load_cache(cache_path)
+    refetch = refetch or set()
+    todo = [i for i in ids if i not in cache or i in refetch]
     print(f"Details: {len(ids) - len(todo)} cached, {len(todo)} to fetch")
     if not todo:
         return cache
     lock = threading.Lock()
+    now = time.time()
     with cache_path.open("a") as out, ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(client.get, f"/movie/{mid}", append_to_response="credits,keywords"): mid
@@ -169,16 +195,100 @@ def fetch_details(client: TMDBClient, ids: list[int], cache_path: Path, workers:
         }
         for n, fut in enumerate(as_completed(futures), 1):
             item = fut.result()
-            if item:
-                slim = slim_details(item)
-                with lock:
+            mid = futures[fut]
+            with lock:
+                if item:
+                    slim = slim_details(item)
+                    slim["fetched_at"] = now
                     out.write(json.dumps(slim) + "\n")
                     cache[slim["id"]] = slim
+                elif mid in cache:
+                    # TMDB returned 404: the movie was deleted or merged.
+                    cache.pop(mid)
             if n % 200 == 0 or n == len(todo):
                 out.flush()
                 print(f"  fetched {n}/{len(todo)}", end="\r", flush=True)
     print()
     return cache
+
+
+def compact_cache(cache: dict[int, dict], cache_path: Path) -> None:
+    """Rewrite the cache with one line per movie, dropping superseded entries."""
+    tmp = cache_path.with_suffix(".tmp")
+    with tmp.open("w") as out:
+        for item in cache.values():
+            out.write(json.dumps(item) + "\n")
+    tmp.replace(cache_path)
+
+
+# --------------------------------------------------------------------------- #
+# Incremental refresh
+# --------------------------------------------------------------------------- #
+def changed_ids(client: TMDBClient, since: dt.date, until: dt.date) -> set[int]:
+    """Ids of movies TMDB reports as edited between two dates (inclusive)."""
+    ids: set[int] = set()
+    start = since
+    while start <= until:
+        end = min(start + dt.timedelta(days=CHANGES_MAX_DAYS - 1), until)
+        page, total = 1, 1
+        while page <= total:
+            data = client.get("/movie/changes", start_date=start.isoformat(),
+                              end_date=end.isoformat(), page=page) or {}
+            ids.update(r["id"] for r in data.get("results", []) if not r.get("adult"))
+            total = min(data.get("total_pages", 0), DISCOVER_PAGE_CAP)
+            page += 1
+        start = end + dt.timedelta(days=1)
+    return ids
+
+
+def stalest(cache: dict[int, dict], ids: list[int], n: int) -> set[int]:
+    """The n ids whose cached details are oldest. Entries from before refresh
+    support have no timestamp and count as oldest."""
+    cached = [i for i in ids if i in cache]
+    cached.sort(key=lambda i: cache[i].get("fetched_at", 0.0))
+    return set(cached[:n])
+
+
+def plan_refresh(
+    client: TMDBClient,
+    ids: list[int],
+    cache: dict[int, dict],
+    last_refresh: dt.date | None,
+    stale_batch: int,
+    today: dt.date | None = None,
+) -> set[int]:
+    """Which already-cached ids to re-fetch. New ids are fetched anyway."""
+    today = today or dt.date.today()
+    wanted = set(ids)
+    refetch: set[int] = set()
+    if last_refresh is not None:
+        # TMDB keeps change history for a limited time; cap the look-back.
+        since = max(last_refresh, today - dt.timedelta(days=90))
+        edited = changed_ids(client, since, today) & wanted
+        print(f"TMDB reports {len(edited)} catalogue movies edited since {since}")
+        refetch |= {i for i in edited if i in cache}
+    refetch |= stalest(cache, [i for i in ids if i not in refetch], stale_batch)
+    return refetch
+
+
+def read_state(cache_dir: Path) -> dict:
+    path = cache_dir / STATE_FILE
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def write_state(cache_dir: Path, **state) -> None:
+    (cache_dir / STATE_FILE).write_text(json.dumps(state, indent=2))
+
+
+def write_catalogue(df: pd.DataFrame, out: Path) -> None:
+    """Write via a temp file so a running app never reads a half-written catalogue."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    df.to_parquet(tmp, index=False, compression="zstd")
+    tmp.replace(out)
 
 
 def slim_details(item: dict) -> dict:
@@ -257,7 +367,7 @@ def read_api_key() -> str | None:
     return key if key and key != "Your_API_Key" else None
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None, client: TMDBClient | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--min-votes", type=int, default=100,
                    help="only include movies with at least this many TMDB votes (default 100)")
@@ -265,20 +375,26 @@ def main(argv: list[str] | None = None) -> None:
                    help="keep only the N most-voted movies (handy for a quick test build)")
     p.add_argument("--first-year", type=int, default=1920,
                    help="query year by year from here; older films are fetched in one batch")
+    p.add_argument("--refresh", action="store_true",
+                   help="update an existing build: rediscover, re-fetch edited and stale movies")
+    p.add_argument("--stale-batch", type=int, default=1000,
+                   help="with --refresh, also re-fetch this many least recently fetched movies")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--rate", type=float, default=35.0, help="max requests per second")
     p.add_argument("--cache-dir", type=Path, default=ROOT / "data" / "cache")
     p.add_argument("--out", type=Path, default=ROOT / "data" / "movies.parquet")
     args = p.parse_args(argv)
 
-    api_key = read_api_key()
-    if not api_key:
-        sys.exit("Set TMDB_API_KEY in the environment or in .env (see .env.example).")
-    client = TMDBClient(api_key, rate=args.rate)
+    if client is None:
+        api_key = read_api_key()
+        if not api_key:
+            sys.exit("Set TMDB_API_KEY in the environment or in .env (see .env.example).")
+        client = TMDBClient(api_key, rate=args.rate)
     args.cache_dir.mkdir(parents=True, exist_ok=True)
+    started = dt.date.today()
 
     ids_path = args.cache_dir / f"ids_minvotes{args.min_votes}.json"
-    if ids_path.exists():
+    if ids_path.exists() and not args.refresh:
         ids = json.loads(ids_path.read_text())
         print(f"Using {len(ids)} cached movie ids from {ids_path.name}")
     else:
@@ -288,12 +404,31 @@ def main(argv: list[str] | None = None) -> None:
     if args.max_movies:
         ids = ids_for_top(client, ids, args.max_movies)
 
-    details = fetch_details(client, ids, args.cache_dir / "details.jsonl", args.workers)
+    details_path = args.cache_dir / "details.jsonl"
+    cache = load_cache(details_path)
+    refetch: set[int] = set()
+    if args.refresh:
+        state = read_state(args.cache_dir)
+        last = state.get("last_refresh") or state.get("last_build")
+        last_date = dt.date.fromisoformat(last) if last else None
+        new = sum(1 for i in ids if i not in cache)
+        refetch = plan_refresh(client, ids, cache, last_date, args.stale_batch, today=started)
+        print(f"Refresh: {new} new movies, {len(refetch)} to re-fetch")
+
+    details = fetch_details(client, ids, details_path, args.workers, refetch=refetch, cache=cache)
+    if args.refresh:
+        compact_cache(details, details_path)
     df = to_frame([details[i] for i in ids if i in details])
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(args.out, index=False, compression="zstd")
+    write_catalogue(df, args.out)
+    key = "last_refresh" if args.refresh else "last_build"
+    write_state(args.cache_dir, **{**read_state(args.cache_dir), key: started.isoformat(),
+                                   "movies": len(df), "min_votes": args.min_votes})
     size_mb = args.out.stat().st_size / 1e6
-    print(f"Wrote {len(df)} movies to {args.out.relative_to(ROOT)} ({size_mb:.1f} MB)")
+    try:
+        shown = args.out.relative_to(ROOT)
+    except ValueError:
+        shown = args.out
+    print(f"Wrote {len(df)} movies to {shown} ({size_mb:.1f} MB)")
 
 
 def ids_for_top(client: TMDBClient, ids: list[int], n: int) -> list[int]:

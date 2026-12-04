@@ -45,7 +45,22 @@ The catalogue is built from the TMDB API with your own key (the same one used fo
 - python scripts/build_catalogue.py --min-votes 500 for a smaller, better-known set
 - python scripts/build_catalogue.py --max-movies 2000 for a quick test build
 
-The build is resumable: raw responses are cached in data/cache/ (git-ignored), so rerunning after an interruption continues where it stopped. Delete data/cache/ to refresh ratings and new releases.  
+The build is resumable: raw responses are cached in data/cache/ (git-ignored), so rerunning after an interruption continues where it stopped.  
+
+## **🔄 Keeping the catalogue fresh**
+
+- python scripts/build_catalogue.py --refresh
+
+This updates an existing build in a few minutes instead of rebuilding from scratch. It re-runs discovery (about 1,300 quick requests) so new releases and films that crossed the vote threshold join and deleted ones drop out, re-fetches movies TMDB reports as edited since the last refresh, and re-fetches the 1,000 movies whose cached details are oldest so ratings and vote counts keep moving. Run daily, every movie is re-fetched in under a month. Use --stale-batch to change the 1,000. The catalogue file is replaced in one step, so the app never reads a half-written file, but a running app keeps the data it loaded until it's restarted.
+
+To run it automatically on a Mac (launchd runs a missed job when the Mac wakes up, which cron doesn't):
+1. cp scripts/com.movierecommendation.refresh.plist ~/Library/LaunchAgents/
+2. In the copy, replace REPO_PATH with the full path of your clone (for example /Users/you/Documents/Movie-Recommendation).
+3. launchctl load ~/Library/LaunchAgents/com.movierecommendation.refresh.plist
+
+It runs daily at 04:30 through scripts/refresh_catalogue.sh, which uses the repo's .venv when there is one and appends to data/refresh.log. Test it right away with launchctl start com.movierecommendation.refresh, and turn it off with launchctl unload on the same path.  
+On Linux, use cron instead: 30 4 * * * /path/to/Movie-Recommendation/scripts/refresh_catalogue.sh
+
 With the TMDB catalogue, posters come straight from the data, so the app makes no API calls while running and needs no key.
 
 TMDB data is free for non-commercial use with attribution, which the app shows in its footer. This product uses the TMDB API but is not endorsed or certified by TMDB.
@@ -58,8 +73,11 @@ Similarity is computed only for your picks, so no precomputed matrix is stored.
 
 ## **🧪 Tests**
 
-- pip install -r requirements-dev.txt
+- pip install -r requirements.txt pytest ruff
 - pytest
+- ruff check .
+
+The tests use a synthetic catalogue and a fake TMDB client, so they need no API key or network. GitHub Actions runs ruff and pytest (Python 3.11 and 3.13) on every pull request and on pushes to main.
 
 ## **📖 Usage**
 
