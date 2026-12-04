@@ -38,7 +38,7 @@ Run the Application: Launch the Streamlit app with:
 
 ## **🗂️ Data Files**
 
-data/movies.parquet: The full catalogue, built from TMDB (about 24k movies at 100+ votes). Git-ignored: build it locally. Used when present.  
+data/movies.parquet: The full catalogue, built from TMDB (about 24k movies at 100+ votes). Git-ignored: build it locally, or let the app download the published copy (see Deploying below). Used when present.  
 imdb_top_1000.csv: The original IMDb top 1000. Used as a fallback when data/movies.parquet hasn't been built.  
 
 ## **📦 Building the big catalogue**
@@ -68,6 +68,20 @@ On Linux, use cron instead: 30 4 * * * /path/to/Movie-Recommendation/scripts/ref
 With the TMDB catalogue, posters come straight from the data, so the key is only needed at run time for where-to-watch lookups.
 
 TMDB data is free for non-commercial use with attribution, which the app shows in its footer. This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+## **☁️ Deploying (Streamlit Cloud)**
+
+The data files aren't in git, so the deployed app downloads them. A scheduled GitHub Action (.github/workflows/refresh-data.yml) builds the catalogue from TMDB every day at 03:30 UTC (a full build the first time, then --refresh), encrypts it and uploads it to the repo's "data" release. The app (data_sync.py) downloads and decrypts it at startup and checks again every 6 hours, so it picks up each refresh without a restart. The files are encrypted because the repo is public and the data belongs to TMDB, so it shouldn't be handed out as a dataset.
+
+One-time setup:
+1. Make a passphrase: openssl rand -base64 32
+2. In GitHub, under Settings > Secrets and variables > Actions, add two repository secrets: TMDB_API_KEY (your TMDB key) and DATA_KEY (the passphrase).
+3. In Streamlit Cloud, open the app's Settings > Secrets and add: DATA_KEY = "the same passphrase"
+4. In GitHub, under Actions > Refresh data, click Run workflow once instead of waiting for the night.
+
+MovieLens collaborative filtering (data/cf.npz) is not published, because MovieLens data may not be redistributed: the online app recommends on content alone, and cf.npz only works in a local clone that built it.
+
+Without DATA_KEY nothing is downloaded, so a local clone keeps using its own data/movies.parquet. To pull the published files locally instead, set DATA_KEY in .env and run python data_sync.py pull.
 
 ## **🧠 How recommendations work**
 
