@@ -17,10 +17,6 @@ on:
         description: "Ignore the saved cache and rebuild from scratch"
         type: boolean
         default: false
-      rebuild_cf:
-        description: "Rebuild the MovieLens collaborative-filtering file"
-        type: boolean
-        default: false
 
 permissions:
   contents: write  # to create the release and upload its files
@@ -96,20 +92,6 @@ jobs:
           # Guard against publishing a broken build over a good one.
           assert n >= 1000, f"only {n} movies: not publishing"
           PY
-
-      # MovieLens ratings don't change, so the CF file is built once (or on request)
-      # rather than daily. Skipped until scripts/build_cf.py exists (the recommender PR).
-      - name: Build the collaborative-filtering file if needed
-        run: |
-          if [ ! -f scripts/build_cf.py ]; then echo "No scripts/build_cf.py yet: skipping"; exit 0; fi
-          if [ "${{ inputs.rebuild_cf }}" != "true" ] && \
-             gh release view "$TAG" --json assets -q '.assets[].name' | grep -qx cf.npz.enc; then
-            echo "cf.npz already published: skipping"; exit 0
-          fi
-          pip install scipy
-          python scripts/build_cf.py
-          mkdir -p dist
-          python data_sync.py encrypt data/cf.npz dist/cf.npz.enc
 
       - name: Publish
         run: |

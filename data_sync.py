@@ -6,7 +6,7 @@ and uploads it to the repo's "data" release; the app downloads and decrypts
 it at startup and again every few hours.
 
 The files are encrypted because the repo is public and the data is TMDB's
-(and, later, MovieLens's), which we may use but shouldn't hand out as a
+, which we may use but shouldn't hand out as a
 dataset. Encryption is keyed by one passphrase, DATA_KEY, kept as a GitHub
 Actions secret and as a Streamlit secret. Without DATA_KEY nothing is
 downloaded and the app uses whatever data it has locally.
@@ -35,9 +35,10 @@ DEFAULT_REPO = "D3prave/Movie-Recommendation"
 RELEASE_TAG = "data"
 MAX_AGE = 6 * 3600  # re-download a file once the local copy is older than this
 # Files the app needs, relative to data/. Each is published as <name>.enc.
-# cf.npz (MovieLens collaborative filtering) is optional: until it's published,
-# its download fails quietly and the app recommends on content alone.
-DATA_FILES = ["movies.parquet", "cf.npz"]
+# MovieLens collaborative filtering (cf.npz) is deliberately not published:
+# Jakub chose to keep MovieLens data on his own machine, so online the app
+# recommends on content alone.
+DATA_FILES = ["movies.parquet"]
 
 
 def _fernet(passphrase: str) -> Fernet:
