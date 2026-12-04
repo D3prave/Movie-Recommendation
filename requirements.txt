@@ -5,3 +5,4 @@ scikit-learn>=1.5,<2
 python-dotenv>=1.0,<2
 requests>=2.32,<3
 scipy>=1.11,<2
+cryptography>=42,<60

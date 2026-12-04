@@ -1,0 +1,102 @@
+name: Refresh data
+
+# Builds the TMDB catalogue and publishes it, encrypted, to the "data" release,
+# where the deployed app downloads it (see data_sync.py). Runs daily; the first
+# run does a full build (~20-30 min), later runs an incremental --refresh.
+#
+# Needs two repository secrets (Settings > Secrets and variables > Actions):
+#   TMDB_API_KEY  your TMDB v3 key or v4 read access token
+#   DATA_KEY      a long random passphrase; the same value goes in Streamlit's secrets
+
+on:
+  schedule:
+    - cron: "30 3 * * *"  # 03:30 UTC daily
+  workflow_dispatch:
+    inputs:
+      full_build:
+        description: "Ignore the saved cache and rebuild from scratch"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write  # to create the release and upload its files
+
+concurrency:
+  group: refresh-data
+  cancel-in-progress: false
+
+env:
+  TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+  DATA_KEY: ${{ secrets.DATA_KEY }}
+  GH_TOKEN: ${{ github.token }}
+  TAG: data
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets
+        run: |
+          missing=""
+          [ -n "$TMDB_API_KEY" ] || missing="$missing TMDB_API_KEY"
+          [ -n "$DATA_KEY" ] || missing="$missing DATA_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::Add these repository secrets under Settings > Secrets and variables > Actions:$missing"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyarrow
+
+      - name: Make sure the data release exists
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
+            --title "Data files (automated)" --latest=false \
+            --notes "Encrypted data files for the deployed app, replaced daily by the Refresh data workflow. They can only be read with the DATA_KEY secret."
+
+      - name: Restore the previous build's cache
+        if: ${{ !inputs.full_build }}
+        run: |
+          mkdir -p prev data
+          if gh release download "$TAG" -p cache.tar.gz.enc -D prev; then
+            python data_sync.py decrypt prev/cache.tar.gz.enc prev/cache.tar.gz
+            tar -xzf prev/cache.tar.gz -C data
+            echo "Restored data/cache"
+          else
+            echo "No saved cache yet: this run does a full build."
+          fi
+
+      - name: Build or refresh the catalogue
+        run: |
+          if [ -f data/cache/details.jsonl ]; then
+            python scripts/build_catalogue.py --refresh
+          else
+            python scripts/build_catalogue.py
+          fi
+
+      - name: Check the result
+        run: |
+          python - <<'PY'
+          import pandas as pd
+          n = len(pd.read_parquet("data/movies.parquet"))
+          print(f"{n} movies")
+          # Guard against publishing a broken build over a good one.
+          assert n >= 1000, f"only {n} movies: not publishing"
+          PY
+
+      - name: Publish
+        run: |
+          mkdir -p dist
+          python data_sync.py encrypt data/movies.parquet dist/movies.parquet.enc
+          tar -czf dist/cache.tar.gz -C data cache
+          python data_sync.py encrypt dist/cache.tar.gz dist/cache.tar.gz.enc
+          gh release upload "$TAG" dist/*.enc --clobber

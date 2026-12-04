@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 import features
 import nl_search
+from data_sync import MAX_AGE, sync_all
 from engine import CF_PATH, HybridRecommender
 from features import Filters, Profile, movie_key
 from recommender import (
@@ -38,27 +39,39 @@ st.set_page_config(page_title="Movie Recommendation System", page_icon="🎥", l
 # --------------------------------------------------------------------------- #
 # Cached resources
 # --------------------------------------------------------------------------- #
-@st.cache_data
+@st.cache_data(ttl=MAX_AGE, max_entries=1, show_spinner="Loading the movie catalogue…")
 def get_movies():
+    # Pull the latest published catalogue first (only when DATA_KEY is set, e.g. on
+    # Streamlit Cloud). The ttl re-runs this every few hours, so the deployed app
+    # picks up the daily refresh without a restart.
+    for name, status in sync_all().items():
+        print(f"data sync: {name}: {status}")  # shows in the Streamlit Cloud logs
     return load_movies()
 
 
-@st.cache_resource
+@st.cache_resource(max_entries=1)
 def get_recommender(movies, cf_version):
     # cf_version (the file's mtime) is only a cache key: a fresh data/cf.npz rebuilds the model.
     return HybridRecommender.load(movies)
+
+
+def catalogue_version(movies):
+    mtime = CATALOGUE_PATH.stat().st_mtime if CATALOGUE_PATH.exists() else None
+    return len(movies), mtime
 
 
 def cf_version():
     return CF_PATH.stat().st_mtime if CF_PATH.exists() else None
 
 
-@st.cache_resource
-def get_title_index(_movies, n_movies):
+@st.cache_resource(max_entries=1)
+def get_title_index(_movies, version):
+    # version changes whenever the catalogue does (count + file time), so a
+    # downloaded refresh rebuilds the index instead of reusing stale row numbers.
     return nl_search.build_title_index(_movies)
 
 
-@st.cache_data
+@st.cache_data(max_entries=1)
 def get_labels(movies):
     # Most-voted first, so the well-known match shows at the top of the search.
     return movies.sort_values("Votes", ascending=False)["Label"].tolist()
@@ -339,7 +352,7 @@ with tab_search:
             results, parsed = nl_search.search(
                 recommender, query, top_n=15,
                 streaming_check=stream_check(search_filters), extra_filters=search_filters,
-                title_index=get_title_index(movies, len(movies)))
+                title_index=get_title_index(movies, catalogue_version(movies)))
         understood = parsed.describe()
         if understood:
             st.markdown("**Understood:** " + " · ".join(f"`{p}`" for p in understood))
