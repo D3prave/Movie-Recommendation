@@ -3,3 +3,4 @@ app.py
 .DS_Store
 __pycache__/
 .pytest_cache/
+data/cache/
