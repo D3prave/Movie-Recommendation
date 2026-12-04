@@ -259,7 +259,7 @@ def mmr(relevance: np.ndarray, similarity: np.ndarray, k: int, diversity: float,
         novelty = np.clip(max_sim, 0, None) if chosen else np.zeros(m)
         gain = (1 - diversity) * rel - diversity * novelty
         gain[~available] = -np.inf
-        for (labels, limit), count in zip(caps, counts):
+        for (labels, limit), count in zip(caps, counts, strict=True):
             full = np.array([count.get(g, 0) >= limit for g in labels])
             if (available & ~full).any():
                 gain[full] = -np.inf
@@ -267,7 +267,7 @@ def mmr(relevance: np.ndarray, similarity: np.ndarray, k: int, diversity: float,
         chosen.append(nxt)
         available[nxt] = False
         max_sim = np.maximum(max_sim, similarity[nxt])
-        for (labels, _), count in zip(caps, counts):
+        for (labels, _), count in zip(caps, counts, strict=True):
             count[labels[nxt]] = count.get(labels[nxt], 0) + 1
     return chosen
 
@@ -376,9 +376,10 @@ class HybridRecommender:
         rows = pool[picked]
         out = self.movies.iloc[rows].assign(Score=score[picked])
         if explain:
-            seeds, reasons = zip(*(self._explain(r, liked, {k: v[picked[n]] for k, v in parts.items()})
-                                   for n, r in enumerate(rows)))
-            out = out.assign(Because_Of=list(seeds), Reason=list(reasons))
+            explained = [self._explain(r, liked, {k: v[picked[n]] for k, v in parts.items()})
+                         for n, r in enumerate(rows)]
+            out = out.assign(Because_Of=[seed for seed, _ in explained],
+                             Reason=[reason for _, reason in explained])
         return out
 
     def _empty(self):
