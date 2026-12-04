@@ -263,8 +263,6 @@ def _fuse(lists, weights, k=RRF_K):
 def _has_text_match(rec, text):
     if not text.strip():
         return False
-    if rec.encoder is not None:
-        return True
     return rec.vectorizer is not None and rec.vectorizer.transform([text]).nnz > 0
 
 

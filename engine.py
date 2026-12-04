@@ -1,16 +1,16 @@
-"""Hybrid recommender: sentence embeddings + TF-IDF + collaborative filtering.
+"""Hybrid recommender: content features + collaborative filtering, no ML model needed.
 
 Three signals score each candidate against the movies the user liked:
 
-* ``emb``  meaning of the plot, genres, cast and director, from a sentence
-  embedding model (precomputed by scripts/build_embeddings.py).
-* ``text`` exact overlaps (same director, same actors, shared keywords),
-  from the TF-IDF model in recommender.py. Always available.
-* ``cf``   "people who liked X also liked Y", from item factors learned on
-  MovieLens ratings (precomputed by scripts/build_cf.py).
+* ``text``  exact overlaps (same director, same actors, shared keywords and
+  plot words), from the TF-IDF model in recommender.py.
+* ``topic`` broader themes: the TF-IDF matrix compressed to a few hundred latent
+  topics (LSA), so films about the same things match without sharing exact words.
+  Computed in a few seconds when the app starts; no files or downloads.
+* ``cf``    "people who liked X also liked Y", from item factors learned on
+  MovieLens ratings (precomputed by scripts/build_cf.py into data/cf.npz).
 
-Missing files are fine: the recommender uses whatever signals exist, and with
-none of the optional files it is a TF-IDF recommender like before.
+If data/cf.npz is missing, the other two signals carry the score.
 
 Candidates come from a vector index (FAISS when installed, NumPy otherwise),
 are scored exactly, then reranked for diversity (maximal marginal relevance)
@@ -26,7 +26,6 @@ Typical use::
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -35,17 +34,30 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from sklearn.decomposition import TruncatedSVD
+
 from recommender import ROOT, fit_tfidf, quality_scores
 
 DATA_DIR = ROOT / "data"
-EMBEDDINGS_PATH = DATA_DIR / "embeddings.npz"
 CF_PATH = DATA_DIR / "cf.npz"
-DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-
 # Relative weight of each signal in the final score (signals are z-scored first).
-DEFAULT_WEIGHTS = {"emb": 0.45, "text": 0.30, "cf": 0.25}
-QUALITY_BOOST = 0.35      # in z-score units: the best-rated film gets +0.35
+DEFAULT_WEIGHTS = {"text": 0.45, "topic": 0.25, "cf": 0.30}
+TOPIC_DIMS = 150         # latent topics for the LSA signal
+# Signals are scaled so a seed's median candidate scores 0 and its best match 1.
+QUALITY_BOOST = 0.08      # the best-rated film gets +0.08
+POPULARITY_BOOST = 0.12   # the most-voted film gets +0.12 (log scale), so obscure
+                          # near-duplicates don't crowd out the films people know
+SHORT_FILM_MINUTES = 40   # with a Runtime column, shorts only appear for short seeds
 DISLIKE_PENALTY = 0.6     # how strongly similarity to a disliked film counts against
+# TMDB tags tone with keywords like "bold" or "complex"; they read oddly as "themes".
+TONE_KEYWORDS = frozenset("""
+admiring adoring amused angry anxious appreciative approving audacious awestruck bold
+cautionary celebratory cheerful complex compassionate critical defiant dignified
+disheartening dramatic earnest empathetic enchant exhilarated familiar frantic hopeful
+horrified incredulous inspirational intense joyful joyous loving melancholy mean
+playful provocative reflective respectful sad sarcastic satirical sentimental somber
+suspenseful sympathetic tense thoughtful thrilling tragic vibrant whimsical witty
+""".split())
 RETRIEVE_PER_SEED = 300   # candidates fetched from each index per liked movie
 EXACT_LIMIT = 30_000      # filtered sets up to this size are scored exhaustively
 
@@ -65,29 +77,6 @@ def _split(value) -> list[str]:
     if not isinstance(value, str) or not value:
         return []
     return [part.strip() for part in value.split(",") if part.strip()]
-
-
-def embedding_text(row) -> str:
-    """The document the sentence model embeds for one movie."""
-    parts = [str(row["Title"]) + "."]
-    if _split(row["Genre"]):
-        parts.append("Genres: " + ", ".join(_split(row["Genre"])) + ".")
-    if _split(row["Director"]):
-        parts.append("Directed by " + ", ".join(_split(row["Director"])[:2]) + ".")
-    if _split(row["Stars"]):
-        parts.append("Starring " + ", ".join(_split(row["Stars"])[:4]) + ".")
-    if _split(row.get("Keywords", "")):
-        parts.append("Themes: " + ", ".join(_split(row["Keywords"])[:12]) + ".")
-    parts.append(str(row["Overview"]))
-    return " ".join(parts)
-
-
-def embedding_texts(movies: pd.DataFrame) -> list[str]:
-    return [embedding_text(row) for _, row in movies.iterrows()]
-
-
-def text_hash(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _normalise(vectors: np.ndarray) -> np.ndarray:
@@ -189,18 +178,6 @@ def align(keys: np.ndarray, source_keys, source_vectors) -> tuple[np.ndarray, np
     return out, present
 
 
-def load_embeddings(movies, path=EMBEDDINGS_PATH):
-    """Returns (vectors, present, model_name), or None if not built."""
-    path = Path(path)
-    if not path.exists():
-        return None
-    with np.load(path, allow_pickle=False) as data:
-        keys, vectors = data["keys"], data["vectors"].astype(np.float32)
-        model = str(data["model"]) if "model" in data else DEFAULT_MODEL
-    vectors, present = align(movie_keys(movies), keys, vectors)
-    return vectors, present, model
-
-
 def load_cf(movies, path=CF_PATH):
     """Returns (vectors, present), or None if not built. Keyed by TMDB id."""
     path = Path(path)
@@ -215,13 +192,22 @@ def load_cf(movies, path=CF_PATH):
 # --------------------------------------------------------------------------- #
 # Scoring helpers
 # --------------------------------------------------------------------------- #
-def _zscore(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    out = np.zeros_like(values, dtype=float)
-    if valid.sum() < 2:
+def _scale(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Rescale so the median valid value is 0 and the maximum is 1 (rows: last axis).
+
+    Unlike a z-score this is not blown up by heavy tails: a sparse keyword
+    signal where most movies score 0 can't drown out a dense semantic one.
+    Invalid entries become 0 (no evidence either way).
+    """
+    values = np.atleast_2d(np.asarray(values, dtype=float))
+    out = np.zeros_like(values)
+    if valid.sum() == 0:
         return out
-    v = values[valid]
-    std = v.std()
-    out[valid] = (v - v.mean()) / std if std > 1e-9 else 0.0
+    v = values[:, valid]
+    med = np.median(v, axis=1, keepdims=True)
+    top = v.max(axis=1, keepdims=True)
+    span = np.where(top - med > 1e-9, top - med, 1.0)
+    out[:, valid] = (v - med) / span
     return out
 
 
@@ -240,40 +226,49 @@ def franchise_key(title: str) -> str:
     return re.sub(r"[^\w]+", " ", t).strip()
 
 
+def franchise_groups(keys, seed_keys=()) -> np.ndarray:
+    """Merge keys that extend a shorter one, so "toy story of terror" joins "toy story"."""
+    roots = sorted({k for k in list(keys) + list(seed_keys) if len(k) >= 4}, key=len)
+    out = []
+    for k in keys:
+        out.append(next((r for r in roots if k == r or k.startswith(r + " ")), k))
+    return np.array(out, dtype=object)
+
+
 def mmr(relevance: np.ndarray, similarity: np.ndarray, k: int, diversity: float,
-        groups=None, max_per_group: int = 2) -> list[int]:
+        groups=None, max_per_group: int = 2, caps=()) -> list[int]:
     """Maximal marginal relevance: positions of k items balancing relevance and novelty.
 
     relevance: (m,) scores; similarity: (m, m) pairwise; diversity in [0, 1].
-    groups: optional (m,) labels (e.g. franchise); at most max_per_group per label
-    unless nothing else is left.
+    groups: optional (m,) labels (e.g. franchise) allowed at most max_per_group times.
+    caps: more (labels, max) pairs of the same kind. A cap is ignored when nothing
+    else is left.
     """
     m = len(relevance)
     k = min(k, m)
     if k <= 0:
         return []
+    caps = list(caps) + ([(groups, max_per_group)] if groups is not None else [])
     span = relevance.max() - relevance.min()
     rel = (relevance - relevance.min()) / span if span > 1e-12 else np.ones(m)
-    chosen = [int(np.argmax(rel))]
-    max_sim = similarity[chosen[0]].copy()
+    max_sim = np.full(m, -np.inf)
     available = np.ones(m, dtype=bool)
-    available[chosen[0]] = False
-    counts: dict = {}
-    if groups is not None:
-        counts[groups[chosen[0]]] = 1
+    counts = [dict() for _ in caps]
+    chosen: list[int] = []
     while len(chosen) < k:
-        gain = (1 - diversity) * rel - diversity * np.clip(max_sim, 0, None)
+        novelty = np.clip(max_sim, 0, None) if chosen else np.zeros(m)
+        gain = (1 - diversity) * rel - diversity * novelty
         gain[~available] = -np.inf
-        if groups is not None:
-            full = np.array([counts.get(g, 0) >= max_per_group for g in groups])
+        for (labels, limit), count in zip(caps, counts):
+            full = np.array([count.get(g, 0) >= limit for g in labels])
             if (available & ~full).any():
                 gain[full] = -np.inf
         nxt = int(np.argmax(gain))
-        if groups is not None:
-            counts[groups[nxt]] = counts.get(groups[nxt], 0) + 1
         chosen.append(nxt)
         available[nxt] = False
         max_sim = np.maximum(max_sim, similarity[nxt])
+        for (labels, _), count in zip(caps, counts):
+            count[labels[nxt]] = count.get(labels[nxt], 0) + 1
     return chosen
 
 
@@ -282,19 +277,18 @@ def mmr(relevance: np.ndarray, similarity: np.ndarray, k: int, diversity: float,
 # --------------------------------------------------------------------------- #
 class HybridRecommender:
     def __init__(self, movies: pd.DataFrame, tfidf, quality: np.ndarray, vectorizer=None,
-                 embeddings: DenseSignal | None = None, cf: DenseSignal | None = None,
-                 model_name: str | None = None, encoder=None, weights: dict | None = None):
+                 topics: DenseSignal | None = None, topic_model=None,
+                 cf: DenseSignal | None = None, weights: dict | None = None):
         self.movies = movies.reset_index(drop=True)
         self.tfidf = tfidf.tocsr()
         self.quality = np.asarray(quality, dtype=float)
         self.vectorizer = vectorizer
         self.signals: dict[str, DenseSignal] = {}
-        if embeddings is not None:
-            self.signals["emb"] = embeddings
+        if topics is not None:
+            self.signals["topic"] = topics
         if cf is not None:
             self.signals["cf"] = cf
-        self.model_name = model_name
-        self._encoder = encoder
+        self.topic_model = topic_model
         self.weights = {**DEFAULT_WEIGHTS, **(weights or {})}
         self._label_index = pd.Series(np.arange(len(self.movies)), index=self.movies["Label"])
         self._label_index = self._label_index[~self._label_index.index.duplicated()]
@@ -302,6 +296,14 @@ class HybridRecommender:
         self._directors = [set(_split(d)) for d in self.movies["Director"]]
         self._stars = [_split(s)[:6] for s in self.movies["Stars"]]
         self._keywords = [_split(k) for k in self.movies["Keywords"].fillna("")]
+        votes = np.log1p(self.movies["Votes"].astype(float).fillna(0).to_numpy())
+        popularity = votes / votes.max() if votes.max() > 0 else np.zeros(len(votes))
+        self.prior = QUALITY_BOOST * self.quality + POPULARITY_BOOST * popularity
+        runtime = self.movies.get("Runtime")
+        self.short = None
+        if runtime is not None:
+            runtime = pd.to_numeric(runtime, errors="coerce").to_numpy(dtype=float)
+            self.short = np.nan_to_num(runtime, nan=999) < SHORT_FILM_MINUTES
         self._franchise = np.array([franchise_key(t) for t in self.movies["Title"]], dtype=object)
 
     # ---- construction ---------------------------------------------------- #
@@ -312,18 +314,18 @@ class HybridRecommender:
         movies = movies.reset_index(drop=True)
         data_dir = Path(data_dir)
         vectorizer, tfidf = fit_tfidf(movies)
-        emb = cf = None
-        model_name = None
-        loaded = load_embeddings(movies, data_dir / EMBEDDINGS_PATH.name)
-        if loaded is not None:
-            vectors, present, model_name = loaded
-            if present.any():
-                emb = DenseSignal(vectors, present, use_faiss=use_faiss)
+        topics = topic_model = None
+        dims = min(TOPIC_DIMS, tfidf.shape[1] - 1, len(movies) - 1)
+        if dims >= 2:
+            topic_model = TruncatedSVD(n_components=dims, random_state=0, algorithm="randomized")
+            vectors = topic_model.fit_transform(tfidf)
+            topics = DenseSignal(vectors, np.ones(len(movies), bool), use_faiss=use_faiss)
+        cf = None
         loaded = load_cf(movies, data_dir / CF_PATH.name)
         if loaded is not None and loaded[1].any():
             cf = DenseSignal(*loaded, use_faiss=use_faiss)
         return cls(movies, tfidf, quality_scores(movies), vectorizer=vectorizer,
-                   embeddings=emb, cf=cf, model_name=model_name, **kwargs)
+                   topics=topics, topic_model=topic_model, cf=cf, **kwargs)
 
     def describe(self) -> dict:
         """Which signals are active and how much of the catalogue they cover."""
@@ -331,8 +333,6 @@ class HybridRecommender:
         for name, sig in self.signals.items():
             info[name] = round(sig.coverage, 3)
             info[name + "_index"] = sig.index.backend
-        if self.model_name:
-            info["model"] = self.model_name
         return info
 
     def indices(self, labels) -> list[int]:
@@ -360,10 +360,15 @@ class HybridRecommender:
             return self._empty()
 
         score, parts = self._score(pool, liked, disliked)
-        shortlist = np.argsort(-score, kind="stable")[: max(top_n * 6, 30)]
+        shortlist = np.argsort(-score, kind="stable")[: max(top_n * 10, 50)]
         if diversity > 0 and len(shortlist) > 1:
+            # With several liked movies, no single one may claim more than its share
+            # (plus one), so mixed tastes all show up in the list.
+            share = -(-top_n // len(liked)) + 1
+            caps = [(parts["seed"][shortlist], share)] if len(liked) > 1 else []
             order = mmr(score[shortlist], self._pairwise(pool[shortlist]), top_n, diversity,
-                        groups=self._franchise[pool[shortlist]])
+                        groups=franchise_groups(self._franchise[pool[shortlist]],
+                                                self._franchise[liked]), caps=caps)
             picked = shortlist[order]
         else:
             picked = shortlist[:top_n]
@@ -417,36 +422,39 @@ class HybridRecommender:
     def _score(self, pool, liked, disliked):
         liked_sims = self._signal_sims(pool, liked)
         disliked_sims = self._signal_sims(pool, disliked)
-        total = np.zeros(len(pool))
-        weight = np.zeros(len(pool))
+        active = {n: self.weights.get(n, 0.0) for n in liked_sims}
+        norm = sum(active.values()) or 1.0
+        per_seed = np.zeros((len(liked), len(pool)))
+        score = np.zeros(len(pool))
         parts = {}
         for name, (sims, present) in liked_sims.items():
-            raw = _aggregate(sims)
+            # Scale each liked movie's similarities on its own, so a seed with many
+            # close matches (a franchise) can't drown out a seed with few.
+            scaled = _scale(sims, present)
+            if scaled.shape[0] < len(liked):  # some seeds lack this signal
+                have = [i for i, s in enumerate(liked) if self.signals[name].present[s]]
+                full = np.zeros((len(liked), len(pool)))
+                full[have] = scaled
+                scaled = full
+            agg = _aggregate(scaled)
             if name in disliked_sims:
-                raw = raw - DISLIKE_PENALTY * disliked_sims[name][0].max(axis=0)
-            z = _zscore(raw, present)
-            parts[name] = np.where(present, z, np.nan)
-            w = self.weights.get(name, 0.0) * present
-            total += w * z
-            weight += w
-        score = np.divide(total, weight, out=np.zeros_like(total), where=weight > 0)
-        score += QUALITY_BOOST * self.quality[pool]
-        # Remember which liked movie each candidate is closest to, for the explanation.
-        best = liked_sims.get("emb", liked_sims["text"])[0]
-        parts["seed"] = np.array(liked)[best.argmax(axis=0)]
+                d_sims, d_present = disliked_sims[name]
+                agg = agg - DISLIKE_PENALTY * np.clip(_scale(d_sims, d_present), 0, None).max(axis=0)
+            w = active[name] / norm
+            per_seed += w * scaled
+            score += w * agg
+            parts[name] = np.where(present, agg, np.nan)
+        score += self.prior[pool]
+        if self.short is not None and not self.short[liked].any():
+            score[self.short[pool]] -= 1.0
+        # Remember which liked movie each candidate relates to most, for the explanation.
+        parts["seed"] = np.array(liked)[per_seed.argmax(axis=0)]
         return score, parts
 
     def _pairwise(self, rows) -> np.ndarray:
-        if "emb" in self.signals:
-            v = self.signals["emb"].vectors[rows]
-            sim = v @ v.T
-            # Rows without an embedding fall back to TF-IDF similarity.
-            missing = ~self.signals["emb"].present[rows]
-            if missing.any():
-                text = (self.tfidf[rows] @ self.tfidf[rows].T).toarray()
-                sim[missing, :] = text[missing, :]
-                sim[:, missing] = text[:, missing]
-            return sim
+        if "topic" in self.signals:
+            v = self.signals["topic"].vectors[rows]
+            return v @ v.T
         return (self.tfidf[rows] @ self.tfidf[rows].T).toarray()
 
     # ---- explanations ---------------------------------------------------- #
@@ -461,14 +469,15 @@ class HybridRecommender:
         if cast:
             reasons.append("also stars " + " and ".join(cast[:2]))
         cf = parts.get("cf")
-        if cf is not None and not np.isnan(cf) and cf > 2.0:
+        if cf is not None and not np.isnan(cf) and cf > 0.6:
             reasons.append("popular with people who liked it")
-        keywords = [k for k in self._keywords[row] if k in set(self._keywords[seed])]
+        keywords = [k for k in self._keywords[row]
+                    if k in set(self._keywords[seed]) and k.lower() not in TONE_KEYWORDS]
         if keywords:
             reasons.append("themes: " + ", ".join(keywords[:3]))
-        emb = parts.get("emb")
-        if not keywords and emb is not None and not np.isnan(emb) and emb > 2.0:
-            reasons.append("similar story and tone")
+        topic = parts.get("topic")
+        if not keywords and topic is not None and not np.isnan(topic) and topic > 0.85:
+            reasons.append("similar themes")
         genres = self._genres[row] & self._genres[seed]
         if genres and len(reasons) < 3:
             reasons.append("both " + "/".join(sorted(genres)[:3]))
@@ -477,51 +486,34 @@ class HybridRecommender:
         return self.movies.at[seed, "Label"], f"Like {seed_title}: " + "; ".join(reasons[:3])
 
     # ---- free-text search ------------------------------------------------ #
-    @property
-    def encoder(self):
-        """The sentence model, loaded on first use; None if not installed or no embeddings."""
-        if self._encoder is None and "emb" in self.signals and self.model_name:
-            try:
-                from sentence_transformers import SentenceTransformer
-            except ImportError:
-                self._encoder = False
-            else:
-                self._encoder = SentenceTransformer(self.model_name)
-        return self._encoder or None
-
     def encode_query(self, text: str):
-        """Embed free text. Returns ("emb", dense unit vector) when the sentence model is
-        available, else ("text", sparse TF-IDF row)."""
-        if self.encoder is not None:
-            vec = self.encoder.encode([text], normalize_embeddings=True)
-            return "emb", _normalise(np.asarray(vec))[0]
+        """Map free text into the catalogue's spaces. Returns ("topic", dense unit vector)
+        when the topic model exists, else ("text", sparse TF-IDF row)."""
         if self.vectorizer is None:
             raise RuntimeError("no vectorizer: build with HybridRecommender.load()")
-        return "text", self.vectorizer.transform([text])
+        sparse_row = self.vectorizer.transform([text])
+        if self.topic_model is not None:
+            return "topic", _normalise(self.topic_model.transform(sparse_row))[0]
+        return "text", sparse_row
 
     def search(self, text: str, top_n: int = 10, mask=None) -> pd.DataFrame:
         """Movies matching a description like "slow-burn sci-fi like Arrival"."""
         n = len(self.movies)
         allowed = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, bool)
-        total = np.zeros(n)
-        weight = 0.0
-        if self.vectorizer is not None:
-            text_sim = np.asarray((self.vectorizer.transform([text]) @ self.tfidf.T).todense()).ravel()
-            total += 0.3 * _zscore(text_sim, allowed)
-            weight += 0.3
-        if self.encoder is not None:
-            _, vec = self.encode_query(text)
-            sig = self.signals["emb"]
-            emb_sim = sig.index.similarity(vec)[0]
-            total += 0.7 * _zscore(emb_sim, allowed & sig.present)
-            weight += 0.7
-        if weight == 0:
+        if self.vectorizer is None or top_n <= 0 or not allowed.any():
             return self._empty().drop(columns=["Because_Of", "Reason"])
-        score = total / weight + 0.5 * QUALITY_BOOST * self.quality
+        sparse_row = self.vectorizer.transform([text])
+        if sparse_row.nnz == 0:  # no known words at all
+            return self._empty().drop(columns=["Because_Of", "Reason"])
+        text_sim = np.asarray((sparse_row @ self.tfidf.T).todense()).ravel()
+        score = _scale(text_sim, allowed)[0]
+        if "topic" in self.signals:
+            _, vec = self.encode_query(text)
+            topic_sim = self.signals["topic"].index.similarity(vec)[0]
+            score = 0.5 * score + 0.5 * _scale(topic_sim, allowed)[0]
+        score = score + self.prior
         score[~allowed] = -np.inf
         top_n = min(top_n, int(allowed.sum()))
-        if top_n <= 0:
-            return self._empty().drop(columns=["Because_Of", "Reason"])
         top = np.argpartition(-score, top_n - 1)[:top_n]
         top = top[np.argsort(-score[top], kind="stable")]
         return self.movies.iloc[top].assign(Score=score[top])

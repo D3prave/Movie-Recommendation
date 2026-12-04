@@ -45,7 +45,7 @@ def get_movies():
 
 @st.cache_resource
 def get_recommender(movies):
-    # Uses data/embeddings.npz and data/cf.npz when they have been built (see README).
+    # Uses data/cf.npz when it has been built (see README).
     return HybridRecommender.load(movies)
 
 

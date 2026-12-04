@@ -1,5 +1,0 @@
-# Optional: only needed to build data/embeddings.npz and for free-text search,
-# plus a faster vector index. The app runs without these.
--r requirements.txt
-sentence-transformers>=3,<7
-faiss-cpu>=1.8,<2
